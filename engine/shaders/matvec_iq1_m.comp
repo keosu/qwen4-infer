@@ -3,6 +3,9 @@
 // d field: the f16 scale is spread over the top nibbles of sc[0..3]. Sub-block
 // ib: two 3-bit scales (first / second 16 elements), four 11-bit grid indices
 // (int8 grid values), +-1/8 deltas.
+#include "iq_grid_layout.h"
+#define SHMEM_BASE GRID_IQ1S
+#define SHMEM_WORDS 4096
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 256
 #define BLOCK_BYTES 56
@@ -20,8 +23,8 @@ float dot32(uint blk, uint sub, uint xb4) {
         const uint qh = l < 2u ? qh0 : qh1;
         const uint idx = ((qs >> (8 * l)) & 0xFFu) | ((qh << ((l & 1u) != 0u ? 4u : 8u)) & 0x700u);
         const float delta = (qh & ((l & 1u) != 0u ? 0x80u : 0x08u)) != 0u ? -0.125 : 0.125;
-        const float t = dot(s8x4(grid[GRID_IQ1S + 2 * idx]) + delta, x4[xb4 + 2 * l]) +
-                        dot(s8x4(grid[GRID_IQ1S + 2 * idx + 1]) + delta, x4[xb4 + 2 * l + 1]);
+        const float t = dot(s8x4(gridw(GRID_IQ1S + 2 * idx)) + delta, x4[xb4 + 2 * l]) +
+                        dot(s8x4(gridw(GRID_IQ1S + 2 * idx + 1)) + delta, x4[xb4 + 2 * l + 1]);
         s += (l < 2 ? dl1 : dl2) * t;
     }
     return s;

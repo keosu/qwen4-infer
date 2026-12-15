@@ -2,6 +2,9 @@
 // IQ2_S (repacked 84 bytes): { f16 d; pad; u8 grid_lo[32] at 4; u8 signs[32] at 36;
 // u8 qh[8] at 68; u8 scales[8] at 76 }. 10-bit grid index = grid_lo | 2 bits of qh;
 // one explicit sign byte per 8 elements.
+#include "iq_grid_layout.h"
+#define SHMEM_BASE GRID_IQ2S
+#define SHMEM_WORDS 2048
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 256
 #define BLOCK_BYTES 84
@@ -12,8 +15,8 @@ float dot32(uint blk, uint sub, uint xb4) {
     [[unroll]] for (uint l = 0; l < 4; ++l) {
         const uint idx = ((qs >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
         const uint sb = (sw >> (8 * l)) & 0xFFu;
-        const float t = dot(u8x4(grid[GRID_IQ2S + 2 * idx]) * sign4(sb), x4[xb4 + 2 * l]) +
-                        dot(u8x4(grid[GRID_IQ2S + 2 * idx + 1]) * sign4(sb >> 4), x4[xb4 + 2 * l + 1]);
+        const float t = dot(u8x4(gridw(GRID_IQ2S + 2 * idx)) * sign4(sb), x4[xb4 + 2 * l]) +
+                        dot(u8x4(gridw(GRID_IQ2S + 2 * idx + 1)) * sign4(sb >> 4), x4[xb4 + 2 * l + 1]);
         if (l < 2) s0 += t; else s1 += t;
     }
     return f16_lo(blk) * 0.25 * ((0.5 + float(sc & 0xFu)) * s0 + (0.5 + float(sc >> 4)) * s1);

@@ -2,6 +2,9 @@
 // IQ3_S (repacked 112 bytes): { f16 d; pad; u8 qs[64] at 4; u8 qh[8] at 68;
 // u8 signs[32] at 76; u8 scales[4] at 108 }.
 // Sub-block ib: db = d*(1 + 2*scale nibble); 9-bit grid index = qs | 1 bit of qh[ib].
+#include "iq_grid_layout.h"
+#define SHMEM_BASE GRID_IQ3S
+#define SHMEM_WORDS 512
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 256
 #define BLOCK_BYTES 112
@@ -14,8 +17,8 @@ float dot32(uint blk, uint sub, uint xb4) {
         const uint i1 = byte8(q0, q1, 2 * l) | ((qh << (8 - 2 * l)) & 256u);
         const uint i2 = byte8(q0, q1, 2 * l + 1) | ((qh << (7 - 2 * l)) & 256u);
         const uint sb = (sw >> (8 * l)) & 0xFFu;
-        s += dot(u8x4(grid[GRID_IQ3S + i1]) * sign4(sb), x4[xb4 + 2 * l]);
-        s += dot(u8x4(grid[GRID_IQ3S + i2]) * sign4(sb >> 4), x4[xb4 + 2 * l + 1]);
+        s += dot(u8x4(gridw(GRID_IQ3S + i1)) * sign4(sb), x4[xb4 + 2 * l]);
+        s += dot(u8x4(gridw(GRID_IQ3S + i2)) * sign4(sb >> 4), x4[xb4 + 2 * l + 1]);
     }
     return f16_lo(blk) * float(1u + 2u * nib) * s;
 }

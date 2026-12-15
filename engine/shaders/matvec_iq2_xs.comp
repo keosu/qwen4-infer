@@ -1,6 +1,9 @@
 #version 450
 // IQ2_XS (repacked 76 bytes): { f16 d; pad; u16 qs[32] at 4; u8 scales[8] at 68 }.
 // Each u16 = 9-bit grid index + 7-bit sign index; a 4-bit scale per 16 elements.
+#include "iq_grid_layout.h"
+#define SHMEM_BASE GRID_IQ2XS
+#define SHMEM_WORDS 1024
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 256
 #define BLOCK_BYTES 76
@@ -10,8 +13,8 @@ float dot32(uint blk, uint sub, uint xb4) {
     [[unroll]] for (uint l = 0; l < 4; ++l) {
         const uint q = ((l < 2u ? w0 : w1) >> (16u * (l & 1u))) & 0xFFFFu;
         const uint idx = q & 511u, sg = ksign((q >> 9));
-        const float t = dot(u8x4(grid[GRID_IQ2XS + 2 * idx]) * sign4(sg), x4[xb4 + 2 * l]) +
-                        dot(u8x4(grid[GRID_IQ2XS + 2 * idx + 1]) * sign4(sg >> 4), x4[xb4 + 2 * l + 1]);
+        const float t = dot(u8x4(gridw(GRID_IQ2XS + 2 * idx)) * sign4(sg), x4[xb4 + 2 * l]) +
+                        dot(u8x4(gridw(GRID_IQ2XS + 2 * idx + 1)) * sign4(sg >> 4), x4[xb4 + 2 * l + 1]);
         if (l < 2) s0 += t; else s1 += t;
     }
     const uint sc = byte_of(blk + 68 + sub);

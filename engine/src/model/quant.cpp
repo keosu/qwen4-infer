@@ -10,11 +10,8 @@
 namespace qwen4 {
 
 namespace {
-// One subgroup per workgroup; QWEN4_MV_WAVE=32 selects wave32 (tuning experiments).
-const uint32_t kSubgroup = [] {
-    const char* e = std::getenv("QWEN4_MV_WAVE");
-    return e ? (uint32_t)std::atoi(e) : 64u;
-}();
+constexpr uint32_t kWorkgroup = 256;  // threads per workgroup (shaders/matvec_main.glsl)
+constexpr uint32_t kSubgroup = 64;    // wave64
 
 // Must match `Push` in shaders/matvec_head.glsl.
 struct Push {
@@ -29,14 +26,13 @@ void put64(uint32_t* dst, const uint64_t* src, size_t n) {
     }
 }
 
-// Enough rows per workgroup that each of the 64 threads gets `items` sub-blocks
-// (QWEN4_MV_ITEMS overrides the default for tuning experiments).
+// One thread per 32-element sub-block: a workgroup covers 256 / (K/32) rows.
+// K/32 must be a power of two <= 256 (true for every matrix of this model).
 uint32_t rows_per_workgroup(uint32_t K) {
-    static const uint32_t items = [] {
-        const char* e = std::getenv("QWEN4_MV_ITEMS");
-        return e ? (uint32_t)std::atoi(e) : 1u;
-    }();
-    return std::clamp(items * kSubgroup / std::max(K / 32, 1u), 1u, 32u);
+    const uint32_t subs = K / 32;
+    if (K % 32 || subs == 0 || subs > kWorkgroup || (subs & (subs - 1)))
+        throw std::runtime_error("matvec: K=" + std::to_string(K) + " not supported");
+    return kWorkgroup / subs;
 }
 }  // namespace
 
@@ -87,7 +83,8 @@ const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, uin
     auto key = std::make_tuple(t, rows, ids);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
-    vkc::PipelineDesc d{shader_for(t, ids), ids ? 5u : 4u, sizeof(Push), {kSubgroup, rows}, kSubgroup};
+    (void)rows;  // the shaders derive rows per workgroup from K
+    vkc::PipelineDesc d{shader_for(t, ids), ids ? 5u : 4u, sizeof(Push), {}, kSubgroup};
     return pipelines_.emplace(key, vkc::Pipeline::create(ctx, d)).first->second;
 }
 

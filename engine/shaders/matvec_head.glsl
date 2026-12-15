@@ -5,6 +5,8 @@
 //
 // Each matvec_<type>.comp file:
 //   1. includes this header,
+//   0. optionally defines SHMEM_BASE / SHMEM_WORDS (a codebook range of the grid
+//      buffer copied to shared memory; decoders read codebooks via gridw()),
 //   2. defines BLOCK_ELEMS / BLOCK_BYTES (repacked size) and
 //        float dot32(uint blk, uint sub, uint xb4)
 //      = dot product of the 32 weights of sub-block `sub` of the block starting
@@ -14,12 +16,12 @@
 // Compiled twice: plain, and with -DMUL_MAT_ID (MoE): workgroup row y = slot,
 // the expert of each slot is read from the `ids` buffer on the GPU.
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
 
 #include "iq_grid_layout.h"
 
-layout(local_size_x_id = 0) in;                   // = subgroup size (one subgroup per workgroup)
-layout(constant_id = 1) const uint NUM_ROWS = 1;  // rows computed per workgroup
+layout(local_size_x = 256) in;  // one sub-block per thread, see matvec_main.glsl
 
 layout(std430, binding = 0) readonly buffer Weights { uint wq[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
@@ -40,6 +42,13 @@ layout(push_constant) uniform Push {
     uint x_stride;       // MUL_MAT_ID: floats between the x of consecutive slots (0 = shared x)
     uint y_stride;       // MUL_MAT_ID: floats between the y of consecutive slots
 } pc;
+
+#ifdef SHMEM_WORDS
+shared uint sgrid[SHMEM_WORDS];
+uint gridw(uint i) { return sgrid[i - SHMEM_BASE]; }
+#else
+uint gridw(uint i) { return grid[i]; }
+#endif
 
 // ---- weight access --------------------------------------------------------------
 uint w32(uint o) { return wq[o >> 2]; }                                   // o 4-byte aligned

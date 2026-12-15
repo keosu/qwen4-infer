@@ -191,9 +191,6 @@ void Model::load_weights() {
         }
         L.router = w.matrix(p + "ffn_gate_inp.weight");
         L.sh_gate = w.matrix(p + "ffn_gate_inp_shexp.weight");
-        L.gate_exps = w.matrix(p + "ffn_gate_exps.weight");
-        L.up_exps = w.matrix(p + "ffn_up_exps.weight");
-        L.down_exps = w.matrix(p + "ffn_down_exps.weight");
         L.gate_sh = w.matrix(p + "ffn_gate_shexp.weight");
         L.up_sh = w.matrix(p + "ffn_up_shexp.weight");
         L.down_sh = w.matrix(p + "ffn_down_shexp.weight");
@@ -207,11 +204,24 @@ void Model::load_weights() {
             L.ple_cw = w.aux(p + "ple_conv1d.weight");
         }
     }
-    std::printf("\n");
     out_hc_norm_ = w.aux("output_hc_norm.weight");
     out_hc_down_ = w.matrix("output_hc_down.weight");
     out_hc_up_ = w.matrix("output_hc_up.weight");
     output_ = w.matrix("output.weight");
+
+    // Routed experts last: every token reads all dense weights above but only
+    // 8/256 of the experts, so if device-local memory runs out it is the
+    // experts that spill to the (slightly slower) host heap.
+    for (int il = 0; il < cfg_.n_layer; ++il) {
+        Layer& L = layers_[il];
+        const std::string p = "blk." + std::to_string(il) + ".";
+        std::printf("\rloading experts %d/%d", il + 1, cfg_.n_layer);
+        std::fflush(stdout);
+        L.gate_exps = w.matrix(p + "ffn_gate_exps.weight");
+        L.up_exps = w.matrix(p + "ffn_up_exps.weight");
+        L.down_exps = w.matrix(p + "ffn_down_exps.weight");
+    }
+    std::printf("\n");
     w.finish_aux();
 }
 
@@ -251,7 +261,7 @@ void Model::create_buffers() {
     b.ple_key = f32_buffer(ctx_, hcn);
     b.ple_val = f32_buffer(ctx_, n);
     b.ple_hist = f32_buffer(ctx_, kPleRing * hcn);
-    b.logits = f32_buffer(ctx_, c.n_vocab, MemKind::HostCached);
+    b.logits = f32_buffer(ctx_, c.n_vocab);  // device-local: GPU writes to host-cached memory are slow
     b.params = f32_buffer(ctx_, 4);
     for (const Layer& L : layers_) {
         if (L.recurrent) {
