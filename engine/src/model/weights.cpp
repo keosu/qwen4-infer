@@ -52,15 +52,14 @@ vkc::BufferRange WeightStore::alloc(uint64_t bytes) {
     return r;
 }
 
-QMatrix WeightStore::matrix(const std::string& name) {
-    const gguf::Tensor& t = file_.tensor(name);
+QMatrix WeightStore::load_into(const gguf::Tensor& t, vkc::BufferRange range) {
     QMatrix m;
     m.type = t.type;
     m.K = (uint32_t)t.dims[0];
     m.N = t.dims.size() > 1 ? (uint32_t)t.dims[1] : 1;  // a 1-D tensor is one row (a dot product)
     const uint64_t packed_row = packed_row_bytes(t.type, t.dims[0]);
     if (t.dims.size() == 3) m.expert_stride = (uint32_t)(packed_row * t.dims[1]);
-    m.data = alloc(packed_row * t.rows());
+    m.data = range;
     char* dst = static_cast<char*>(m.data.buffer->mapped) + m.data.offset;
     if (packed_row == gguf::row_bytes(t.type, t.dims[0])) {
         file_.read(t, dst);  // layout unchanged: read straight into GPU memory
@@ -71,6 +70,23 @@ QMatrix WeightStore::matrix(const std::string& name) {
         repack_blocks(t.type, raw.data(), reinterpret_cast<uint8_t*>(dst), n_blocks);
     }
     return m;
+}
+
+static uint64_t packed_bytes(const gguf::Tensor& t) { return packed_row_bytes(t.type, t.dims[0]) * t.rows(); }
+
+QMatrix WeightStore::matrix(const std::string& name) {
+    const gguf::Tensor& t = file_.tensor(name);
+    return load_into(t, alloc(packed_bytes(t)));
+}
+
+std::pair<QMatrix, QMatrix> WeightStore::matrix_pair(const std::string& a, const std::string& b) {
+    const gguf::Tensor& ta = file_.tensor(a);
+    const gguf::Tensor& tb = file_.tensor(b);
+    const uint64_t na = packed_bytes(ta), nb = packed_bytes(tb);
+    vkc::BufferRange both = alloc(na + nb);
+    QMatrix ma = load_into(ta, vkc::BufferRange(*both.buffer, both.offset, na));
+    QMatrix mb = load_into(tb, vkc::BufferRange(*both.buffer, both.offset + na, nb));
+    return {ma, mb};
 }
 
 uint32_t WeightStore::aux(const std::string& name) {

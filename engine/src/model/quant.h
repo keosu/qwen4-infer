@@ -7,7 +7,7 @@
 #include "vk/commands.h"
 
 #include <map>
-#include <tuple>
+#include <utility>
 
 namespace qwen4 {
 
@@ -38,13 +38,21 @@ public:
                    const vkc::BufferRange& x, uint32_t x_off, uint32_t x_stride,
                    const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride);
 
+    // Fused MoE gate+up: `gate` and `up` are stacked expert matrices of the same
+    // type stored back to back (up.data starts right after gate.data in the same
+    // buffer). For slot s: y[s*N + r] = silu(gate_e[r] . x) * (up_e[r] . x).
+    void record_gate_up(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
+                        const QMatrix& gate, const QMatrix& up, const vkc::BufferRange& ids,
+                        uint32_t n_slots, const vkc::BufferRange& x, const vkc::BufferRange& y);
+
     const vkc::Buffer& grids() const { return grids_; }
-    static std::string shader_for(gguf::Type t, bool with_ids);  // e.g. "matvec_iq3_s_id.spv"
+    enum class Variant { Plain, Ids, GateUp };
+    static std::string shader_for(gguf::Type t, Variant v);  // e.g. "matvec_iq3_s_id.spv"
 
 private:
-    const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, uint32_t rows, bool ids);
+    const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, Variant v);
     vkc::Buffer grids_;
-    std::map<std::tuple<gguf::Type, uint32_t, bool>, vkc::Pipeline> pipelines_;
+    std::map<std::pair<gguf::Type, Variant>, vkc::Pipeline> pipelines_;
 };
 
 }  // namespace qwen4

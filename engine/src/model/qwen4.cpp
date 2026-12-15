@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <tuple>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -218,8 +219,7 @@ void Model::load_weights() {
         const std::string p = "blk." + std::to_string(il) + ".";
         std::printf("\rloading experts %d/%d", il + 1, cfg_.n_layer);
         std::fflush(stdout);
-        L.gate_exps = w.matrix(p + "ffn_gate_exps.weight");
-        L.up_exps = w.matrix(p + "ffn_up_exps.weight");
+        std::tie(L.gate_exps, L.up_exps) = w.matrix_pair(p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight");
         L.down_exps = w.matrix(p + "ffn_down_exps.weight");
     }
     std::printf("\n");
@@ -417,12 +417,10 @@ void Model::record() {
         run(K.moe_route, {b.router, b.ids, b.wts}, PushRoute{(uint32_t)c.n_expert, used}, 1);
         run(K.swiglu, {b.shg, b.shu, b.shh}, PushN{(uint32_t)c.n_ff_shared}, (c.n_ff_shared + 255) / 256);
         bar("moe.route");
-        mv_id(L.gate_exps, used, b.x, 0, b.ge, ff);
-        mv_id(L.up_exps, used, b.x, 0, b.ue, ff);
+        mv_.record_gate_up(ctx_, rec_, pool_, L.gate_exps, L.up_exps, b.ids, used, b.x, b.he);  // silu(g)*u
+        pending += 2ull * used * L.gate_exps.expert_stride;
         mv(L.down_sh, b.shh, b.sho);
         bar("moe.gate_up");
-        run(K.swiglu, {b.ge, b.ue, b.he}, PushN{used * ff}, (used * ff + 255) / 256);
-        bar("moe.swiglu");
         mv_id(L.down_exps, used, b.he, ff, b.de, n);
         bar("moe.down");
         run(K.moe_combine, {b.de, b.wts, b.sho, b.sg, b.y}, PushCombine{n, used}, (n + 255) / 256);

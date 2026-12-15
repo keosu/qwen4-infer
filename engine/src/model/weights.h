@@ -30,6 +30,9 @@ public:
     // Raw ggml bytes of a tensor as a matvec operand (K = dims[0], N = dims[1]).
     // 3-D tensors are stacked experts: N = dims[1], expert_stride = one expert.
     QMatrix matrix(const std::string& name);
+    // Two tensors placed back to back in one arena (for fused kernels such as
+    // the MoE gate+up matvec).
+    std::pair<QMatrix, QMatrix> matrix_pair(const std::string& a, const std::string& b);
 
     // Float32 copy of a small tensor in the aux buffer; returns its float offset.
     uint32_t aux(const std::string& name);
@@ -41,6 +44,7 @@ public:
 
 private:
     vkc::BufferRange alloc(uint64_t bytes);
+    QMatrix load_into(const gguf::Tensor& t, vkc::BufferRange range);
 
     const vkc::Context& ctx_;
     const gguf::File& file_;

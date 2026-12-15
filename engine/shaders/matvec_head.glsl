@@ -41,6 +41,7 @@ layout(push_constant) uniform Push {
     uint ids_offset;     // MUL_MAT_ID: first id in `ids`
     uint x_stride;       // MUL_MAT_ID: floats between the x of consecutive slots (0 = shared x)
     uint y_stride;       // MUL_MAT_ID: floats between the y of consecutive slots
+    uint up_offset;      // GATE_UP: bytes from the gate matrices to the up matrices
 } pc;
 
 #ifdef SHMEM_WORDS

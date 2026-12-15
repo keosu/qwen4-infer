@@ -17,6 +17,7 @@ constexpr uint32_t kSubgroup = 64;    // wave64
 struct Push {
     uint32_t K, N, w_offset, x_offset, y_offset;
     uint32_t expert_stride, ids_offset, x_stride, y_stride;
+    uint32_t up_offset;
 };
 
 void put64(uint32_t* dst, const uint64_t* src, size_t n) {
@@ -36,7 +37,7 @@ uint32_t rows_per_workgroup(uint32_t K) {
 }
 }  // namespace
 
-std::string Matvec::shader_for(gguf::Type t, bool with_ids) {
+std::string Matvec::shader_for(gguf::Type t, Variant v) {
     using gguf::Type;
     const char* base = nullptr;
     switch (t) {
@@ -56,7 +57,7 @@ std::string Matvec::shader_for(gguf::Type t, bool with_ids) {
         default:
             throw std::runtime_error(std::string("no matvec kernel for ") + gguf::type_info(t).name);
     }
-    return std::string(base) + (with_ids ? "_id.spv" : ".spv");
+    return std::string(base) + (v == Variant::Ids ? "_id.spv" : v == Variant::GateUp ? "_gu.spv" : ".spv");
 }
 
 void Matvec::init(const vkc::Context& ctx) {
@@ -79,12 +80,11 @@ void Matvec::destroy(const vkc::Context& ctx) {
     grids_.destroy(ctx);
 }
 
-const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, uint32_t rows, bool ids) {
-    auto key = std::make_tuple(t, rows, ids);
+const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, Variant v) {
+    auto key = std::make_pair(t, v);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
-    (void)rows;  // the shaders derive rows per workgroup from K
-    vkc::PipelineDesc d{shader_for(t, ids), ids ? 5u : 4u, sizeof(Push), {}, kSubgroup};
+    vkc::PipelineDesc d{shader_for(t, v), v == Variant::Plain ? 4u : 5u, sizeof(Push), {}, kSubgroup};
     return pipelines_.emplace(key, vkc::Pipeline::create(ctx, d)).first->second;
 }
 
@@ -92,9 +92,9 @@ void Matvec::record(const vkc::Context& ctx, vkc::Recorder& rec, vkc::Descriptor
                     const QMatrix& w, const vkc::BufferRange& x, uint32_t x_off,
                     const vkc::BufferRange& y, uint32_t y_off) {
     const uint32_t rows = rows_per_workgroup(w.K);
-    const vkc::Pipeline& p = pipeline(ctx, w.type, rows, false);
+    const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::Plain);
     VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_)});
-    Push pc{w.K, w.N, 0, x_off, y_off, 0, 0, 0, 0};
+    Push pc{w.K, w.N, 0, x_off, y_off, 0, 0, 0, 0, 0};
     rec.dispatch(p, set, &pc, (w.N + rows - 1) / rows);
 }
 
@@ -103,10 +103,24 @@ void Matvec::record_id(const vkc::Context& ctx, vkc::Recorder& rec, vkc::Descrip
                        const vkc::BufferRange& x, uint32_t x_off, uint32_t x_stride,
                        const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride) {
     const uint32_t rows = rows_per_workgroup(w.K);
-    const vkc::Pipeline& p = pipeline(ctx, w.type, rows, true);
+    const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::Ids);
     VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_), ids});
-    Push pc{w.K, w.N, 0, x_off, y_off, w.expert_stride, ids_off, x_stride, y_stride};
+    Push pc{w.K, w.N, 0, x_off, y_off, w.expert_stride, ids_off, x_stride, y_stride, 0};
     rec.dispatch(p, set, &pc, (w.N + rows - 1) / rows, n_slots);
+}
+
+void Matvec::record_gate_up(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
+                            const QMatrix& gate, const QMatrix& up, const vkc::BufferRange& ids,
+                            uint32_t n_slots, const vkc::BufferRange& x, const vkc::BufferRange& y) {
+    if (gate.type != up.type || gate.K != up.K || gate.N != up.N || gate.data.buffer != up.data.buffer ||
+        up.data.offset != gate.data.offset + gate.data.size || gate.K / 32 > kSubgroup)
+        throw std::runtime_error("record_gate_up: gate/up must be same-shaped, adjacent, K <= 2048");
+    const uint32_t rows = rows_per_workgroup(gate.K);
+    const vkc::Pipeline& p = pipeline(ctx, gate.type, Variant::GateUp);
+    const vkc::BufferRange both(*gate.data.buffer, gate.data.offset, gate.data.size + up.data.size);
+    VkDescriptorSet set = pool.bind(ctx, p, {both, x, y, vkc::BufferRange(grids_), ids});
+    Push pc{gate.K, gate.N, 0, 0, 0, gate.expert_stride, 0, 0, gate.N, (uint32_t)gate.data.size};
+    rec.dispatch(p, set, &pc, (gate.N + rows - 1) / rows, n_slots);
 }
 
 }  // namespace qwen4

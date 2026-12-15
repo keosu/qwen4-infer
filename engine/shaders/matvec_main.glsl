@@ -41,9 +41,17 @@ void main() {
 #endif
 
     float v = 0.0;
+#ifdef GATE_UP
+    // Fused MoE gate+up: the up matrix follows the gate matrix at pc.up_offset
+    // bytes; both use the same x. Output = silu(gate . x) * (up . x).
+    float vu = 0.0;
+#endif
     if (row < pc.N) {
         const uint blk = w_base + row * row_bytes + (s / SUBS_PER_BLOCK) * BLOCK_BYTES;
         v = dot32(blk, s % SUBS_PER_BLOCK, (x_base + s * 32) >> 2);
+#ifdef GATE_UP
+        vu = dot32(blk + pc.up_offset, s % SUBS_PER_BLOCK, (x_base + s * 32) >> 2);
+#endif
     }
 
     if (subs <= gl_SubgroupSize) {
@@ -56,7 +64,20 @@ void main() {
             case 32: v = subgroupClusteredAdd(v, 32); break;
             default: v = subgroupAdd(v); break;
         }
+#ifdef GATE_UP
+        switch (subs) {
+            case 1: break;
+            case 2: vu = subgroupClusteredAdd(vu, 2); break;
+            case 4: vu = subgroupClusteredAdd(vu, 4); break;
+            case 8: vu = subgroupClusteredAdd(vu, 8); break;
+            case 16: vu = subgroupClusteredAdd(vu, 16); break;
+            case 32: vu = subgroupClusteredAdd(vu, 32); break;
+            default: vu = subgroupAdd(vu); break;
+        }
+        if (s == 0 && row < pc.N) y[y_base + row] = v / (1.0 + exp(-v)) * vu;
+#else
         if (s == 0 && row < pc.N) y[y_base + row] = v;
+#endif
     } else {
         v = subgroupAdd(v);
         if (subgroupElect()) red_sh[gl_SubgroupID] = v;

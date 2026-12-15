@@ -32,6 +32,7 @@ foreach(src ${SHADER_SOURCES})
   compile_shader(${src} ${name})
   if (name MATCHES "^matvec_")
     compile_shader(${src} ${name}_id MUL_MAT_ID)   # MoE variant: expert ids read on the GPU
+    compile_shader(${src} ${name}_gu MUL_MAT_ID GATE_UP)  # fused MoE gate+up+SwiGLU
   endif()
 endforeach()
 add_custom_target(shaders ALL DEPENDS ${SPV_FILES})
