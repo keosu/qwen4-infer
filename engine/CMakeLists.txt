@@ -47,6 +47,7 @@ add_library(qwen4core STATIC
   src/gguf/gguf.cpp
   src/model/config.cpp
   src/model/quant.cpp
+  src/model/repack.cpp
   src/model/weights.cpp
   src/model/qwen4.cpp
 )

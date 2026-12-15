@@ -1,22 +1,21 @@
 #version 450
-// IQ2_S: block of 256 = { f16 d; u8 qs[64] (32 grid bytes, then 32 sign bytes);
-// u8 qh[8]; u8 scales[8] }. 10-bit grid index = qs[l] | 2 bits of qh[ib];
+// IQ2_S (repacked 84 bytes): { f16 d; pad; u8 grid_lo[32] at 4; u8 signs[32] at 36;
+// u8 qh[8] at 68; u8 scales[8] at 76 }. 10-bit grid index = grid_lo | 2 bits of qh;
 // one explicit sign byte per 8 elements.
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 256
-#define BLOCK_BYTES 82
-float dot32(uint blk, uint sub, uint xb) {
-    const uint qs = blk + 2 + sub * 4, signs = blk + 2 + 32 + sub * 4;
-    const uint qh = u8(blk + 66 + sub), sc = u8(blk + 74 + sub);
+#define BLOCK_BYTES 84
+float dot32(uint blk, uint sub, uint xb4) {
+    const uint qs = w32(blk + 4 + 4 * sub), sw = w32(blk + 36 + 4 * sub);
+    const uint qh = byte_of(blk + 68 + sub), sc = byte_of(blk + 76 + sub);
     float s0 = 0.0, s1 = 0.0;
     [[unroll]] for (uint l = 0; l < 4; ++l) {
-        const uint idx = u8(qs + l) | ((qh << (8 - 2 * l)) & 0x300u);
-        const uint sb = u8(signs + l);
-        float s = 0.0;
-        [[unroll]] for (uint j = 0; j < 8; ++j)
-            s += float(grid8(GRID_IQ2S, idx, j)) * sgn(sb, j) * x[xb + 8 * l + j];
-        if (l < 2) s0 += s; else s1 += s;
+        const uint idx = ((qs >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+        const uint sb = (sw >> (8 * l)) & 0xFFu;
+        const float t = dot(u8x4(grid[GRID_IQ2S + 2 * idx]) * sign4(sb), x4[xb4 + 2 * l]) +
+                        dot(u8x4(grid[GRID_IQ2S + 2 * idx + 1]) * sign4(sb >> 4), x4[xb4 + 2 * l + 1]);
+        if (l < 2) s0 += t; else s1 += t;
     }
-    return f16(blk) * 0.25 * ((0.5 + float(sc & 0xFu)) * s0 + (0.5 + float(sc >> 4)) * s1);
+    return f16_lo(blk) * 0.25 * ((0.5 + float(sc & 0xFu)) * s0 + (0.5 + float(sc >> 4)) * s1);
 }
 #include "matvec_main.glsl"

@@ -1,7 +1,8 @@
 // Generic matvec driver. A workgroup (one subgroup) computes NUM_ROWS rows.
 // Work items are 32-element sub-blocks: item i -> (row r, sub-block s); the
-// threads stride over all NUM_ROWS * K/32 items, then each row's partial sums
-// are reduced with subgroupAdd.
+// threads stride over all NUM_ROWS * K/32 items (consecutive threads take
+// consecutive sub-blocks of a row, so weight reads are contiguous), then each
+// row's partial sums are reduced with subgroupAdd.
 
 #define SUBS_PER_BLOCK (BLOCK_ELEMS / 32)
 
@@ -30,7 +31,7 @@ void main() {
         const uint row = row0 + r;
         if (row >= pc.N) continue;
         const uint blk = w_base + row * row_bytes + (s / SUBS_PER_BLOCK) * BLOCK_BYTES;
-        acc[r] += dot32(blk, s % SUBS_PER_BLOCK, x_base + s * 32);
+        acc[r] += dot32(blk, s % SUBS_PER_BLOCK, (x_base + s * 32) >> 2);
     }
 
     [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {

@@ -1,27 +1,28 @@
 // Shared declarations for the quantized matrix-vector kernels  y = W x.
 //
+// Weights are in the repacked, 4-byte aligned layout (engine/src/model/repack.h)
+// and read as 32-bit words; x is read as vec4.
+//
 // Each matvec_<type>.comp file:
 //   1. includes this header,
-//   2. defines BLOCK_ELEMS / BLOCK_BYTES and
-//        float dot32(uint blk, uint sub, uint xb)
+//   2. defines BLOCK_ELEMS / BLOCK_BYTES (repacked size) and
+//        float dot32(uint blk, uint sub, uint xb4)
 //      = dot product of the 32 weights of sub-block `sub` of the block starting
-//        at byte `blk` of the weight buffer with x[xb .. xb+31],
+//        at byte `blk` with the 8 vec4 x4[xb4 .. xb4+7],
 //   3. includes matvec_main.glsl.
 //
 // Compiled twice: plain, and with -DMUL_MAT_ID (MoE): workgroup row y = slot,
 // the expert of each slot is read from the `ids` buffer on the GPU.
-#extension GL_EXT_shader_8bit_storage : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 
 #include "iq_grid_layout.h"
 
-layout(local_size_x_id = 0) in;           // = subgroup size (one subgroup per workgroup)
+layout(local_size_x_id = 0) in;                   // = subgroup size (one subgroup per workgroup)
 layout(constant_id = 1) const uint NUM_ROWS = 1;  // rows computed per workgroup
 
-layout(std430, binding = 0) readonly buffer Weights { uint8_t wq[]; };
-layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer Weights { uint wq[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Grids { uint grid[]; };
 #ifdef MUL_MAT_ID
@@ -32,7 +33,7 @@ layout(push_constant) uniform Push {
     uint K;              // columns (input features)
     uint N;              // rows (output features)
     uint w_offset;       // byte offset of row 0 (of expert 0) inside the weight binding
-    uint x_offset;       // float offset of x
+    uint x_offset;       // float offset of x (multiple of 4)
     uint y_offset;       // float offset of y
     uint expert_stride;  // MUL_MAT_ID: bytes per expert matrix
     uint ids_offset;     // MUL_MAT_ID: first id in `ids`
@@ -40,18 +41,21 @@ layout(push_constant) uniform Push {
     uint y_stride;       // MUL_MAT_ID: floats between the y of consecutive slots
 } pc;
 
-// ---- byte-level access to the weight buffer ---------------------------------
-uint u8(uint o) { return uint(wq[o]); }
-int i8(uint o) { return int(int8_t(wq[o])); }
-uint u16(uint o) { return u8(o) | (u8(o + 1) << 8); }
-uint u32(uint o) { return u16(o) | (u16(o + 2) << 16); }
-float f16(uint o) { return unpackHalf2x16(u16(o)).x; }
+// ---- weight access --------------------------------------------------------------
+uint w32(uint o) { return wq[o >> 2]; }                                   // o 4-byte aligned
+uint byte_of(uint o) { return (wq[o >> 2] >> (8u * (o & 3u))) & 0xFFu; }  // any o
+int sbyte_of(uint o) { return int(byte_of(o) << 24) >> 24; }               // signed byte
+float f16_lo(uint o) { return unpackHalf2x16(w32(o)).x; }                 // f16 in the low half of a word
 
-// ---- codebooks ----------------------------------------------------------------
-// byte j (0..7) of 64-bit grid entry k of the table at word offset `base`
-uint grid8(uint base, uint k, uint j) { return (grid[base + 2 * k + (j >> 2)] >> (8 * (j & 3))) & 0xffu; }
-// byte j (0..3) of 32-bit grid entry k
-uint grid4(uint base, uint k, uint j) { return (grid[base + k] >> (8 * j)) & 0xffu; }
-// signed byte j of a 64-bit entry (IQ1 grids hold int8 values)
-int grid8s(uint base, uint k, uint j) { return int(grid8(base, k, j) << 24) >> 24; }
-float sgn(uint bits, uint j) { return (bits & (1u << j)) != 0u ? -1.0 : 1.0; }
+// ---- word -> 4 lanes ----------------------------------------------------------
+vec4 u8x4(uint w) { return vec4(w & 0xFFu, (w >> 8) & 0xFFu, (w >> 16) & 0xFFu, w >> 24); }
+vec4 s8x4(uint w) {
+    const int i = int(w);
+    return vec4(bitfieldExtract(i, 0, 8), bitfieldExtract(i, 8, 8), bitfieldExtract(i, 16, 8), bitfieldExtract(i, 24, 8));
+}
+// +-1 for the 4 lowest bits of `bits` (bit set -> -1)
+vec4 sign4(uint bits) {
+    return vec4(1.0) - 2.0 * vec4(bits & 1u, (bits >> 1) & 1u, (bits >> 2) & 1u, (bits >> 3) & 1u);
+}
+// byte j (0..7) of the 8 bytes held in words (lo, hi)
+uint byte8(uint lo, uint hi, uint j) { return ((j < 4u ? lo : hi) >> (8u * (j & 3u))) & 0xFFu; }

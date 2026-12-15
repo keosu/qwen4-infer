@@ -3,6 +3,7 @@
 //
 // Usage: test_matvec MODEL-00001.gguf reference/golden/matvec
 #include "model/quant.h"
+#include "model/repack.h"
 
 #include <cmath>
 #include <cstdio>
@@ -48,8 +49,13 @@ int main(int argc, char** argv) {
         const uint64_t row_bytes = gguf::row_bytes(t.type, K);
         const uint64_t expert_bytes = expert >= 0 ? t.dims[1] * row_bytes * (uint64_t)expert : 0;
 
-        Buffer w = Buffer::create(ctx, rows * row_bytes, MemKind::DeviceLocal);
-        model.read(t, w.mapped, expert_bytes + first * row_bytes, rows * row_bytes);
+        // read the raw ggml rows, then repack into the GPU layout
+        std::vector<uint8_t> raw(rows * row_bytes);
+        model.read(t, raw.data(), expert_bytes + first * row_bytes, rows * row_bytes);
+        const uint64_t packed = qwen4::packed_row_bytes(t.type, K) * rows;
+        Buffer w = Buffer::create(ctx, packed, MemKind::DeviceLocal);
+        qwen4::repack_blocks(t.type, raw.data(), static_cast<uint8_t*>(w.mapped),
+                             rows * K / gguf::type_info(t.type).block_elems);
         auto xv = read_floats(dir + "/" + xf, K);
         auto yv = read_floats(dir + "/" + yf, rows);
         Buffer x = Buffer::create(ctx, K * 4, MemKind::DeviceLocal);
@@ -77,7 +83,7 @@ int main(int argc, char** argv) {
         // Expert-id variant: the matrix sits in expert slot 1 (slot 0 is zeros);
         // two slots both select expert 1 and share x -> both outputs must match.
         {
-            const uint64_t mat = rows * row_bytes;
+            const uint64_t mat = packed;
             Buffer w2 = Buffer::create(ctx, 2 * mat, MemKind::DeviceLocal);
             std::memset(w2.mapped, 0, mat);
             std::memcpy(static_cast<char*>(w2.mapped) + mat, w.mapped, mat);

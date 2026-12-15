@@ -1,11 +1,15 @@
 #version 450
-// BF16 weights: the upper 16 bits of an IEEE float.
+// BF16 weights: the upper 16 bits of an IEEE float; a word holds 2 elements.
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 32
 #define BLOCK_BYTES 64
-float dot32(uint blk, uint sub, uint xb) {
+float dot32(uint blk, uint sub, uint xb4) {
     float s = 0.0;
-    [[unroll]] for (uint j = 0; j < 32; ++j) s += uintBitsToFloat(u16(blk + 2 * j) << 16) * x[xb + j];
+    [[unroll]] for (uint v = 0; v < 8; ++v) {
+        const uint a = w32(blk + 8 * v), b = w32(blk + 8 * v + 4);
+        const vec4 w = uintBitsToFloat(uvec4(a << 16, a & 0xFFFF0000u, b << 16, b & 0xFFFF0000u));
+        s += dot(w, x4[xb4 + v]);
+    }
     return s;
 }
 #include "matvec_main.glsl"

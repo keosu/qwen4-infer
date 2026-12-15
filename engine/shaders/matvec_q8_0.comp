@@ -1,11 +1,11 @@
 #version 450
-// Q8_0: block of 32 = { f16 d; int8 qs[32] }, w = d * q.
+// Q8_0 (repacked 36 bytes): { f16 d; pad; int8 qs[32] at 4 }, w = d * q.
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 32
-#define BLOCK_BYTES 34
-float dot32(uint blk, uint sub, uint xb) {
+#define BLOCK_BYTES 36
+float dot32(uint blk, uint sub, uint xb4) {
     float s = 0.0;
-    [[unroll]] for (uint j = 0; j < 32; ++j) s += float(i8(blk + 2 + j)) * x[xb + j];
-    return f16(blk) * s;
+    [[unroll]] for (uint v = 0; v < 8; ++v) s += dot(s8x4(w32(blk + 4 + 4 * v)), x4[xb4 + v]);
+    return f16_lo(blk) * s;
 }
 #include "matvec_main.glsl"

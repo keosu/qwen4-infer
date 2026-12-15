@@ -31,8 +31,9 @@ class Model {
 public:
     // `max_ctx`: KV-cache length (dense attention: <= indexer top-k for now).
     // `debug`: also record copies of intermediate values (see checkpoints()).
+    // `profile`: timestamp every stage; print_profile() after a step.
     Model(const std::string& model_path, const std::string& ngram_path, uint32_t max_ctx = 2048,
-          bool debug = false);
+          bool debug = false, bool profile = false);
     ~Model();
 
     const Config& config() const { return cfg_; }
@@ -47,6 +48,7 @@ public:
     const float* debug_data(const Checkpoint& c) const;
 
     double last_step_gpu_ms() const { return last_gpu_ms_; }
+    void print_profile() const;
 
 private:
     struct Layer;
@@ -58,6 +60,9 @@ private:
     Config cfg_;
     uint32_t max_ctx_;
     bool debug_;
+    bool profile_;
+    std::vector<uint64_t> prof_bytes_;   // weight bytes per profiled interval
+    std::vector<double> last_intervals_;
     std::unique_ptr<gguf::File> file_;
     vkc::Context ctx_;
     std::unique_ptr<WeightStore> weights_;

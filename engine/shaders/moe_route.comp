@@ -1,6 +1,8 @@
 #version 450
 // MoE router: probs = softmax(logits); pick the top n_used experts (ties ->
 // lower index); weights = probs[top] / max(sum, 6.103515625e-5).
+// Each of the n_used rounds is a parallel arg-max over all experts: a
+// workgroup max of the value, then a workgroup min of the index holding it.
 #include "ops_common.glsl"
 layout(local_size_x = 256) in;   // = n_expert
 layout(std430, binding = 0) readonly buffer L { float logits[]; };
@@ -8,34 +10,28 @@ layout(std430, binding = 1) writeonly buffer Ids { uint ids[]; };
 layout(std430, binding = 2) writeonly buffer Wts { float wts[]; };
 layout(push_constant) uniform Push { uint n_expert, n_used; } pc;
 
-shared float p[256];
+shared float picked_p[16];
 
 void main() {
     const uint t = gl_LocalInvocationID.x;
-    const float l = t < pc.n_expert ? logits[t] : -3.402823e38;
+    const bool valid = t < pc.n_expert;
+    const float l = valid ? logits[t] : -3.402823e38;
     const float m = wg_max(l);
-    const float e = t < pc.n_expert ? exp(l - m) : 0.0;
-    const float sum = wg_sum(e);
-    p[t] = e / sum;
-    barrier();
-    if (t == 0) {
-        uint pick[16];
-        float total = 0.0;
-        for (uint k = 0; k < pc.n_used; ++k) {
-            uint best = 0;
-            float bv = -1.0;
-            for (uint i = 0; i < pc.n_expert; ++i) {
-                bool used = false;
-                for (uint j = 0; j < k; ++j) used = used || pick[j] == i;
-                if (!used && p[i] > bv) { bv = p[i]; best = i; }
-            }
-            pick[k] = best;
-            total += bv;
+    const float e = valid ? exp(l - m) : 0.0;
+    float p = e / wg_sum(e);   // this thread's probability; set to -1 once picked
+    if (!valid) p = -1.0;
+
+    float total = 0.0;
+    for (uint k = 0; k < pc.n_used; ++k) {
+        const float best = wg_max(p);
+        const uint idx = uint(-wg_max(p == best ? -float(t) : -1e9));  // lowest index with the max
+        total += best;
+        if (t == 0) {
+            ids[k] = idx;
+            picked_p[k] = best;
         }
-        total = max(total, 6.103515625e-5);
-        for (uint k = 0; k < pc.n_used; ++k) {
-            ids[k] = pick[k];
-            wts[k] = p[pick[k]] / total;
-        }
+        if (t == idx) p = -1.0;
     }
+    barrier();
+    if (t < pc.n_used) wts[t] = picked_p[t] / max(total, 6.103515625e-5);
 }

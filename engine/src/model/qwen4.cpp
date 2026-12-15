@@ -1,6 +1,8 @@
 #include "model/qwen4.h"
 
+#include <algorithm>
 #include <chrono>
+#include <map>
 #include <cstdio>
 #include <cstring>
 
@@ -120,8 +122,9 @@ Buffer f32_buffer(const vkc::Context& c, uint64_t n, MemKind kind = MemKind::Dev
 // ---------------------------------------------------------------------------
 // construction
 // ---------------------------------------------------------------------------
-Model::Model(const std::string& model_path, const std::string& ngram_path, uint32_t max_ctx, bool debug)
-    : max_ctx_(max_ctx), debug_(debug) {
+Model::Model(const std::string& model_path, const std::string& ngram_path, uint32_t max_ctx, bool debug,
+             bool profile)
+    : max_ctx_(max_ctx), debug_(debug), profile_(profile) {
     file_ = std::make_unique<gguf::File>(std::vector<std::string>{model_path, ngram_path});
     cfg_ = Config::from_gguf(*file_);
     if (max_ctx_ > (uint32_t)cfg_.idx_top_k)
@@ -138,7 +141,7 @@ Model::Model(const std::string& model_path, const std::string& ngram_path, uint3
     weights_->print_summary();
     create_buffers();
     pool_ = vkc::DescriptorPool::create(ctx_, 8192, 49152);
-    rec_ = vkc::Recorder::create(ctx_, 4);
+    rec_ = vkc::Recorder::create(ctx_, profile_ ? 4096 : 4);
     record();
     ctx_.print_memory_budget();
 }
@@ -282,11 +285,27 @@ void Model::record() {
     const float eps = c.eps;
 
     rec_.begin(ctx_);
-    auto bar = [&] { rec_.barrier(); };
+    uint64_t pending = 0;  // weight bytes read since the last barrier (profiling)
+    auto bar = [&](const char* label) {
+        rec_.barrier();
+        if (profile_) {
+            rec_.timestamp(label);
+            prof_bytes_.push_back(pending);
+        }
+        pending = 0;
+    };
     auto run = [&](const Pipeline& p, std::vector<BufferRange> bufs, const auto& push, uint32_t gx) {
         rec_.dispatch(p, pool_.bind(ctx_, p, bufs), &push, gx);
     };
-    auto mv = [&](const QMatrix& w, const Buffer& x, const Buffer& y) { mv_.record(ctx_, rec_, pool_, w, x, 0, y, 0); };
+    auto mv = [&](const QMatrix& w, const Buffer& x, const Buffer& y) {
+        mv_.record(ctx_, rec_, pool_, w, x, 0, y, 0);
+        pending += w.data.size;
+    };
+    auto mv_id = [&](const QMatrix& w, uint32_t used, const Buffer& x, uint32_t x_stride, const Buffer& y,
+                     uint32_t y_stride) {
+        mv_.record_id(ctx_, rec_, pool_, w, b.ids, 0, used, x, 0, x_stride, y, 0, y_stride);
+        pending += (uint64_t)used * w.expert_stride;
+    };
     uint64_t dbg = 0;
     auto checkpoint = [&](const std::string& name, const Buffer& src, uint32_t count) {
         if (!debug_) return;
@@ -298,19 +317,19 @@ void Model::record() {
     // Hyper-connection mix: xn = per-stream rmsnorm(res); x = mixed block input; lo[lr..] = inject
     auto hc_mix = [&](uint32_t norm_off, const QMatrix& down, const QMatrix& up) {
         run(K.rmsnorm, {b.res, weights_->aux_buffer(), b.xn}, PushRms{n, 0, norm_off, n, 0, eps}, hc);
-        bar();
+        bar("hc.norm");
         mv(down, b.xn, b.lo);
-        bar();
+        bar("hc.down");
         run(K.hc_lowrank, {b.lo}, PushLowRank{(uint32_t)c.hc_lr, hc}, 1);
-        bar();
+        bar("hc.lowrank");
         mv(up, b.lo, b.gate);
-        bar();
+        bar("hc.up");
         run(K.hc_pre, {b.xn, b.gate, b.x}, PushHcPre{n, hc}, (n + 255) / 256);
-        bar();
+        bar("hc.pre");
     };
     auto hc_combine = [&] {
         run(K.hc_post, {b.res, b.y, b.lo}, PushHcPost{n, hc, (uint32_t)c.hc_lr}, (hcn + 255) / 256);
-        bar();
+        bar("hc.post");
     };
 
     int gdn_i = 0, qsa_i = 0;
@@ -321,12 +340,12 @@ void Model::record() {
         if (L.ple) {
             mv(L.ple_key, b.ple_emb, b.ple_key);
             mv(L.ple_value, b.ple_emb, b.ple_val);
-            bar();
+            bar("ple.proj");
             run(K.ple_mix, {b.res, b.ple_key, b.ple_val, weights_->aux_buffer(), b.ple_hist, b.params},
                 PushPle{n, hc, L.ple_nk, L.ple_nq, L.ple_nc, L.ple_cw, (uint32_t)c.ple_conv_k,
                         (uint32_t)c.ple_ngram, kPleRing, eps},
                 hc);
-            bar();
+            bar("ple.mix");
         }
 
         // ---- attention block -------------------------------------------------
@@ -335,37 +354,37 @@ void Model::record() {
         if (L.recurrent) {
             mv(L.qkvz, b.x, b.qkvz);
             mv(L.ba, b.x, b.ba);
-            bar();
+            bar("gdn.proj");
             run(K.gdn_conv, {b.qkvz, weights_->aux_buffer(), b.conv_state[gdn_i], b.conv},
                 PushConv{(uint32_t)c.gdn_conv_dim(), L.conv_w}, (c.gdn_conv_dim() + 255) / 256);
-            bar();
+            bar("gdn.conv");
             run(K.gdn_recur,
                 {b.conv, b.ba, b.qkvz, b.ssm_state[gdn_i], weights_->aux_buffer(), b.gdn_o},
                 PushRecur{(uint32_t)c.gdn_hk, (uint32_t)c.gdn_hv, (uint32_t)c.gdn_dk, (uint32_t)c.gdn_dv,
                           (uint32_t)c.gdn_key_dim(), (uint32_t)c.gdn_conv_dim(), L.dt_bias, L.ssm_a,
                           L.ssm_norm, eps},
                 c.gdn_hv);
-            bar();
+            bar("gdn.recur");
             mv(L.ssm_out, b.gdn_o, b.y);
-            bar();
+            bar("gdn.out");
             checkpoint("linear_attn_out" + sfx, b.y, n);
             ++gdn_i;
         } else {
             mv(L.wq, b.x, b.qg);
             mv(L.wk, b.x, b.kin);
             mv(L.wv, b.x, b.vin);
-            bar();
+            bar("qsa.proj");
             run(K.qsa_prep,
                 {b.qg, b.kin, b.vin, weights_->aux_buffer(), b.qout, b.kcache[qsa_i], b.vcache[qsa_i], b.params},
                 PushQsaPrep{(uint32_t)c.head_dim, (uint32_t)c.n_head, (uint32_t)c.n_head_kv, (uint32_t)c.n_rot,
                             L.q_norm, L.k_norm, c.rope_base, eps},
                 c.n_head + 2 * c.n_head_kv);
-            bar();
+            bar("qsa.prep");
             run(K.qsa_attn, {b.qout, b.kcache[qsa_i], b.vcache[qsa_i], b.qg, b.attn, b.params},
                 PushQsaAttn{(uint32_t)c.head_dim, (uint32_t)c.n_head, (uint32_t)c.n_head_kv}, c.n_head);
-            bar();
+            bar("qsa.attn");
             mv(L.wo, b.attn, b.y);
-            bar();
+            bar("qsa.out");
             checkpoint("attn_output" + sfx, b.y, n);
             ++qsa_i;
         }
@@ -380,20 +399,20 @@ void Model::record() {
         mv(L.sh_gate, b.x, b.sg);
         mv(L.gate_sh, b.x, b.shg);
         mv(L.up_sh, b.x, b.shu);
-        bar();
+        bar("moe.router+shexp");
         run(K.moe_route, {b.router, b.ids, b.wts}, PushRoute{(uint32_t)c.n_expert, used}, 1);
         run(K.swiglu, {b.shg, b.shu, b.shh}, PushN{(uint32_t)c.n_ff_shared}, (c.n_ff_shared + 255) / 256);
-        bar();
-        mv_.record_id(ctx_, rec_, pool_, L.gate_exps, b.ids, 0, used, b.x, 0, 0, b.ge, 0, ff);
-        mv_.record_id(ctx_, rec_, pool_, L.up_exps, b.ids, 0, used, b.x, 0, 0, b.ue, 0, ff);
+        bar("moe.route");
+        mv_id(L.gate_exps, used, b.x, 0, b.ge, ff);
+        mv_id(L.up_exps, used, b.x, 0, b.ue, ff);
         mv(L.down_sh, b.shh, b.sho);
-        bar();
+        bar("moe.gate_up");
         run(K.swiglu, {b.ge, b.ue, b.he}, PushN{used * ff}, (used * ff + 255) / 256);
-        bar();
-        mv_.record_id(ctx_, rec_, pool_, L.down_exps, b.ids, 0, used, b.he, 0, ff, b.de, 0, n);
-        bar();
+        bar("moe.swiglu");
+        mv_id(L.down_exps, used, b.he, ff, b.de, n);
+        bar("moe.down");
         run(K.moe_combine, {b.de, b.wts, b.sho, b.sg, b.y}, PushCombine{n, used}, (n + 255) / 256);
-        bar();
+        bar("moe.combine");
         checkpoint("ffn_out" + sfx, b.y, n);
         hc_combine();
         checkpoint("hc_combine" + sfx, b.res, hcn);
@@ -401,18 +420,23 @@ void Model::record() {
 
     // ---- output head: final hyper-connection mixer (no inject) + LM head -----
     run(K.rmsnorm, {b.res, weights_->aux_buffer(), b.xn}, PushRms{n, 0, out_hc_norm_, n, 0, eps}, hc);
-    bar();
+    bar("out.norm");
     mv(out_hc_down_, b.xn, b.lo);
-    bar();
+    bar("out.down");
     run(K.hc_lowrank, {b.lo}, PushLowRank{(uint32_t)c.hc_lr, hc}, 1);
-    bar();
+    bar("out.lowrank");
     mv(out_hc_up_, b.lo, b.gate);
-    bar();
+    bar("out.up");
     run(K.hc_pre, {b.xn, b.gate, b.x}, PushHcPre{n, hc}, (n + 255) / 256);
-    bar();
+    bar("out.pre");
     checkpoint("result_norm", b.x, n);
     mv(output_, b.x, b.logits);
-    rec_.timestamp("step");
+    if (profile_) {
+        rec_.timestamp("out.lm_head");
+        prof_bytes_.push_back(pending);
+    } else {
+        rec_.timestamp("step");
+    }
     rec_.end();
 }
 
@@ -473,8 +497,30 @@ const float* Model::step(int32_t token) {
     }
 
     rec_.submit_and_wait(ctx_);
-    last_gpu_ms_ = rec_.read_intervals(ctx_)[0] * 1e3;
+    last_intervals_ = rec_.read_intervals(ctx_);
+    last_gpu_ms_ = 0;
+    for (double t : last_intervals_) last_gpu_ms_ += t * 1e3;
     return b.logits.data<float>();
+}
+
+void Model::print_profile() const {
+    if (!profile_ || last_intervals_.empty()) return;
+    struct Agg { double ms = 0; uint64_t bytes = 0; int count = 0; };
+    std::map<std::string, Agg> agg;
+    const auto& labels = rec_.timestamp_labels;
+    for (size_t i = 0; i < last_intervals_.size(); ++i) {
+        Agg& a = agg[labels[i + 1]];
+        a.ms += last_intervals_[i] * 1e3;
+        a.bytes += prof_bytes_[i];
+        a.count++;
+    }
+    std::vector<std::pair<std::string, Agg>> rows(agg.begin(), agg.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    std::printf("\n%-18s %8s %6s %10s %8s %7s\n", "stage", "ms", "%", "weights MB", "GB/s", "count");
+    for (const auto& [name, a] : rows)
+        std::printf("%-18s %8.2f %5.1f%% %10.1f %8.1f %7d\n", name.c_str(), a.ms, 100 * a.ms / last_gpu_ms_,
+                    a.bytes / 1e6, a.ms > 0 ? a.bytes / (a.ms * 1e6) : 0.0, a.count);
+    std::printf("%-18s %8.2f\n", "total", last_gpu_ms_);
 }
 
 const float* Model::debug_data(const Checkpoint& cp) const {

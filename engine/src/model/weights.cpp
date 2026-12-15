@@ -1,5 +1,7 @@
 #include "model/weights.h"
 
+#include "model/repack.h"
+
 #include <cstdio>
 #include <cstring>
 
@@ -56,9 +58,18 @@ QMatrix WeightStore::matrix(const std::string& name) {
     m.type = t.type;
     m.K = (uint32_t)t.dims[0];
     m.N = t.dims.size() > 1 ? (uint32_t)t.dims[1] : 1;  // a 1-D tensor is one row (a dot product)
-    if (t.dims.size() == 3) m.expert_stride = (uint32_t)(gguf::row_bytes(t.type, t.dims[0]) * t.dims[1]);
-    m.data = alloc(t.bytes);
-    file_.read(t, static_cast<char*>(m.data.buffer->mapped) + m.data.offset);
+    const uint64_t packed_row = packed_row_bytes(t.type, t.dims[0]);
+    if (t.dims.size() == 3) m.expert_stride = (uint32_t)(packed_row * t.dims[1]);
+    m.data = alloc(packed_row * t.rows());
+    char* dst = static_cast<char*>(m.data.buffer->mapped) + m.data.offset;
+    if (packed_row == gguf::row_bytes(t.type, t.dims[0])) {
+        file_.read(t, dst);  // layout unchanged: read straight into GPU memory
+    } else {
+        std::vector<uint8_t> raw(t.bytes);
+        file_.read(t, raw.data());
+        const uint64_t n_blocks = t.elements() / gguf::type_info(t.type).block_elems;
+        repack_blocks(t.type, raw.data(), reinterpret_cast<uint8_t*>(dst), n_blocks);
+    }
     return m;
 }
 

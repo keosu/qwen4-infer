@@ -4,7 +4,7 @@
 // FILE (raw float32) and FILE.idx (name step offset count), for comparison
 // with the Python reference (reference/compare_engine.py).
 //
-// Usage: run_tokens MODEL.gguf NGRAM.gguf --tokens 760,6511,314 [--gen 8] [--dump out.bin]
+// Usage: run_tokens MODEL.gguf NGRAM.gguf --tokens 760,6511,314 [--gen 8] [--dump out.bin] [--profile]
 #include "model/qwen4.h"
 
 #include <algorithm>
@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> tokens;
     int gen = 8;
     std::string dump;
+    bool profile = false;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--tokens" && i + 1 < argc) {
@@ -30,12 +31,14 @@ int main(int argc, char** argv) {
             for (std::string t; std::getline(ss, t, ',');) tokens.push_back(std::stoi(t));
         } else if (a == "--gen" && i + 1 < argc) {
             gen = std::stoi(argv[++i]);
+        } else if (a == "--profile") {
+            profile = true;
         } else if (a == "--dump" && i + 1 < argc) {
             dump = argv[++i];
         }
     }
 
-    qwen4::Model model(argv[1], argv[2], 2048, !dump.empty());
+    qwen4::Model model(argv[1], argv[2], 2048, !dump.empty(), profile);
     const int n_vocab = model.config().n_vocab;
     std::ofstream dbin, didx;
     if (!dump.empty()) {
@@ -77,5 +80,6 @@ int main(int argc, char** argv) {
     std::printf("generated:");
     for (size_t i = tokens.size(); i < feed.size(); ++i) std::printf(" %d", feed[i]);
     std::printf("\nmean GPU time per step: %.1f ms\n", total_ms / std::max(steps, 1));
+    model.print_profile();  // per-stage breakdown of the last step (with --profile)
     return 0;
 }
