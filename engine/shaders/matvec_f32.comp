@@ -1,0 +1,11 @@
+#version 450
+// F32 weights: 4 bytes per element.
+#include "matvec_head.glsl"
+#define BLOCK_ELEMS 32
+#define BLOCK_BYTES 128
+float dot32(uint blk, uint sub, uint xb) {
+    float s = 0.0;
+    [[unroll]] for (uint j = 0; j < 32; ++j) s += uintBitsToFloat(u32(blk + 4 * j)) * x[xb + j];
+    return s;
+}
+#include "matvec_main.glsl"

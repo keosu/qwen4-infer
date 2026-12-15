@@ -1,0 +1,23 @@
+#version 450
+// Q5_K: block of 256 = { f16 d, dmin; u8 scales[12]; u8 qh[32]; u8 qs[128] }.
+// Like Q4_K plus a 5th bit: bit j of qh[l] adds 16.
+#include "matvec_head.glsl"
+#include "kquant_scales.glsl"
+#define BLOCK_ELEMS 256
+#define BLOCK_BYTES 176
+float dot32(uint blk, uint sub, uint xb) {
+    float sc, m;
+    scale_min_k4(sub, blk + 4, sc, m);
+    const uint qh = blk + 16;
+    const uint qs = blk + 48 + (sub / 2) * 32;
+    const uint shift = (sub & 1u) * 4;
+    float sq = 0.0, sx = 0.0;
+    [[unroll]] for (uint l = 0; l < 32; ++l) {
+        const float xv = x[xb + l];
+        const uint q = ((u8(qs + l) >> shift) & 0xFu) + (((u8(qh + l) >> sub) & 1u) << 4);
+        sq += float(q) * xv;
+        sx += xv;
+    }
+    return f16(blk) * sc * sq - f16(blk + 2) * m * sx;
+}
+#include "matvec_main.glsl"

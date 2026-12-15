@@ -1,0 +1,23 @@
+#version 450
+// IQ3_S: block of 256 = { f16 d; u8 qs[64]; u8 qh[8]; u8 signs[32]; u8 scales[4] }.
+// Sub-block ib: db = d*(1 + 2*scale nibble); 9-bit grid index = qs | 1 bit of qh[ib].
+#include "matvec_head.glsl"
+#define BLOCK_ELEMS 256
+#define BLOCK_BYTES 110
+float dot32(uint blk, uint sub, uint xb) {
+    const uint nib = (u8(blk + 106 + sub / 2) >> (4 * (sub & 1u))) & 0xFu;
+    const float db = f16(blk) * float(1u + 2u * nib);
+    const uint qs = blk + 2 + 8 * sub, qh = u8(blk + 66 + sub), signs = blk + 74 + 4 * sub;
+    float s = 0.0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uint i1 = u8(qs + 2 * l) | ((qh << (8 - 2 * l)) & 256u);
+        const uint i2 = u8(qs + 2 * l + 1) | ((qh << (7 - 2 * l)) & 256u);
+        const uint sb = u8(signs + l);
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            s += float(grid4(GRID_IQ3S, i1, j)) * sgn(sb, j) * x[xb + 8 * l + j];
+            s += float(grid4(GRID_IQ3S, i2, j)) * sgn(sb, j + 4) * x[xb + 8 * l + j + 4];
+        }
+    }
+    return db * s;
+}
+#include "matvec_main.glsl"

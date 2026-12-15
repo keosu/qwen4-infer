@@ -1,0 +1,22 @@
+#version 450
+// Q4_K: block of 256 = { f16 d, dmin; u8 scales[12]; u8 qs[128] }.
+// Sub-block j (32 elems): 64-elem chunk c = j/2, low (j even) or high nibble of
+// qs[c*32 + l]; w = d*sc_j*q - dmin*m_j.
+#include "matvec_head.glsl"
+#include "kquant_scales.glsl"
+#define BLOCK_ELEMS 256
+#define BLOCK_BYTES 144
+float dot32(uint blk, uint sub, uint xb) {
+    float sc, m;
+    scale_min_k4(sub, blk + 4, sc, m);
+    const uint qs = blk + 16 + (sub / 2) * 32;
+    const uint shift = (sub & 1u) * 4;
+    float sq = 0.0, sx = 0.0;
+    [[unroll]] for (uint l = 0; l < 32; ++l) {
+        const float xv = x[xb + l];
+        sq += float((u8(qs + l) >> shift) & 0xFu) * xv;
+        sx += xv;
+    }
+    return f16(blk) * sc * sq - f16(blk + 2) * m * sx;
+}
+#include "matvec_main.glsl"

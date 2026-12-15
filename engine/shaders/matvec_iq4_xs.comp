@@ -1,0 +1,20 @@
+#version 450
+// IQ4_XS: block of 256 = { f16 d; u16 scales_h; u8 scales_l[4]; u8 qs[128] }.
+// Sub-block ib: 6-bit scale ls, dl = d*(ls-32); byte qs[ib*16+j]: low nibble ->
+// element j, high nibble -> element j+16; value = kvalues_iq4nl[nibble].
+#include "matvec_head.glsl"
+#define BLOCK_ELEMS 256
+#define BLOCK_BYTES 136
+float dot32(uint blk, uint sub, uint xb) {
+    const uint ls = ((u8(blk + 4 + sub / 2) >> (4 * (sub & 1u))) & 0xFu) |
+                    (((u16(blk + 2) >> (2 * sub)) & 3u) << 4);
+    const uint qs = blk + 8 + sub * 16;
+    float s = 0.0;
+    [[unroll]] for (uint j = 0; j < 16; ++j) {
+        const uint q = u8(qs + j);
+        s += float(int(grid[GRID_KVALUES_IQ4NL + (q & 0xFu)])) * x[xb + j];
+        s += float(int(grid[GRID_KVALUES_IQ4NL + (q >> 4)])) * x[xb + j + 16];
+    }
+    return f16(blk) * float(int(ls) - 32) * s;
+}
+#include "matvec_main.glsl"

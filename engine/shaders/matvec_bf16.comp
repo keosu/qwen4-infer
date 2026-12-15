@@ -1,0 +1,11 @@
+#version 450
+// BF16 weights: the upper 16 bits of an IEEE float.
+#include "matvec_head.glsl"
+#define BLOCK_ELEMS 32
+#define BLOCK_BYTES 64
+float dot32(uint blk, uint sub, uint xb) {
+    float s = 0.0;
+    [[unroll]] for (uint j = 0; j < 32; ++j) s += uintBitsToFloat(u16(blk + 2 * j) << 16) * x[xb + j];
+    return s;
+}
+#include "matvec_main.glsl"

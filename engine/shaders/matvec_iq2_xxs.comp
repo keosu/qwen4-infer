@@ -1,0 +1,19 @@
+#version 450
+// IQ2_XXS: block of 256 = { f16 d; u16 qs[32] }. Sub-block ib = two u32 words:
+// a0 holds four 8-bit grid indices, a1 four 7-bit sign indices + a 4-bit scale.
+#include "matvec_head.glsl"
+#define BLOCK_ELEMS 256
+#define BLOCK_BYTES 66
+float dot32(uint blk, uint sub, uint xb) {
+    const uint a0 = u32(blk + 2 + sub * 8), a1 = u32(blk + 6 + sub * 8);
+    const float db = f16(blk) * (0.5 + float(a1 >> 28)) * 0.25;
+    float s = 0.0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        const uint idx = (a0 >> (8 * l)) & 0xFFu;
+        const uint signs = grid[GRID_KSIGNS + ((a1 >> (7 * l)) & 127u)];
+        [[unroll]] for (uint j = 0; j < 8; ++j)
+            s += float(grid8(GRID_IQ2XXS, idx, j)) * sgn(signs, j) * x[xb + 8 * l + j];
+    }
+    return db * s;
+}
+#include "matvec_main.glsl"

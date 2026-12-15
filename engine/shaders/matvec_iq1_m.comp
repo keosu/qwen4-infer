@@ -1,0 +1,29 @@
+#version 450
+// IQ1_M: block of 256 = { u8 qs[32]; u8 qh[16]; u16 sc[4] }. There is no d field:
+// the f16 scale is spread over the top nibbles of sc[0..3]. Sub-block ib: two
+// 3-bit scales (first / second 16 elements), four 11-bit grid indices, +-1/8 deltas.
+#include "matvec_head.glsl"
+#define BLOCK_ELEMS 256
+#define BLOCK_BYTES 56
+float dot32(uint blk, uint sub, uint xb) {
+    const uint sc0 = u16(blk + 48), sc1 = u16(blk + 50), sc2 = u16(blk + 52), sc3 = u16(blk + 54);
+    const uint dbits = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+    const float d = unpackHalf2x16(dbits).x;
+    const uint sc = u16(blk + 48 + 2 * (sub / 2));
+    const float dl1 = d * float(2u * ((sc >> (6 * (sub & 1u))) & 7u) + 1u);
+    const float dl2 = d * float(2u * ((sc >> (6 * (sub & 1u) + 3)) & 7u) + 1u);
+    const uint qs = blk + 4 * sub, qh0 = u8(blk + 32 + 2 * sub), qh1 = u8(blk + 33 + 2 * sub);
+    const uint idx[4] = uint[4](u8(qs + 0) | ((qh0 << 8) & 0x700u), u8(qs + 1) | ((qh0 << 4) & 0x700u),
+                                u8(qs + 2) | ((qh1 << 8) & 0x700u), u8(qs + 3) | ((qh1 << 4) & 0x700u));
+    const float delta[4] = float[4]((qh0 & 0x08u) != 0u ? -0.125 : 0.125, (qh0 & 0x80u) != 0u ? -0.125 : 0.125,
+                                    (qh1 & 0x08u) != 0u ? -0.125 : 0.125, (qh1 & 0x80u) != 0u ? -0.125 : 0.125);
+    float s = 0.0;
+    [[unroll]] for (uint l = 0; l < 4; ++l) {
+        float t = 0.0;
+        [[unroll]] for (uint j = 0; j < 8; ++j)
+            t += (float(grid8s(GRID_IQ1S, idx[l], j)) + delta[l]) * x[xb + 8 * l + j];
+        s += (l < 2 ? dl1 : dl2) * t;
+    }
+    return s;
+}
+#include "matvec_main.glsl"

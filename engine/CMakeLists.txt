@@ -32,8 +32,9 @@ add_library(qwen4core STATIC
   src/vk/commands.cpp
   src/gguf/gguf.cpp
   src/model/config.cpp
+  src/model/quant.cpp
 )
-target_include_directories(qwen4core PUBLIC src)
+target_include_directories(qwen4core PUBLIC src shaders)
 target_link_libraries(qwen4core PUBLIC Vulkan::Vulkan)
 target_compile_definitions(qwen4core PUBLIC QWEN4_SHADER_DIR="${SHADER_OUT_DIR}")
 add_dependencies(qwen4core shaders)
@@ -46,3 +47,9 @@ target_link_libraries(bench_bandwidth PRIVATE qwen4core)
 
 add_executable(inspect_model tools/inspect_model.cpp)
 target_link_libraries(inspect_model PRIVATE qwen4core)
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+add_executable(test_matvec tests/test_matvec.cpp)
+target_link_libraries(test_matvec PRIVATE qwen4core)
