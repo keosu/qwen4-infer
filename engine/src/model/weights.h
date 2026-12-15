@@ -16,6 +16,7 @@
 #include "gguf/gguf.h"
 #include "model/quant.h"
 
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -47,7 +48,8 @@ private:
         vkc::Buffer buf;
         uint64_t used = 0;
     };
-    std::vector<Arena> arenas_;
+    // deque: QMatrix ranges point at arena buffers, so their addresses must stay put
+    std::deque<Arena> arenas_;
     std::vector<float> aux_host_;
     vkc::Buffer aux_buf_;
     uint64_t bytes_device_ = 0, bytes_host_ = 0;
