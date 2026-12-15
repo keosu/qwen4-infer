@@ -1,0 +1,8 @@
+build/
+out/
+.vs/
+__pycache__/
+*.pyc
+reference/golden/
+*.npy
+*.spv

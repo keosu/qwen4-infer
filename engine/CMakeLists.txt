@@ -1,0 +1,43 @@
+# ---------------------------------------------------------------------------
+# Shaders: every shaders/*.comp is compiled by glslc into build/shaders/<name>.spv.
+# The engine loads .spv files at runtime from the directory given by
+# QWEN4_SHADER_DIR (compile-time default below), so editing a shader only needs
+# a rebuild of the `shaders` target.
+# ---------------------------------------------------------------------------
+file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.comp)
+file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl)
+set(SHADER_OUT_DIR ${CMAKE_BINARY_DIR}/shaders)
+set(SPV_FILES "")
+foreach(src ${SHADER_SOURCES})
+  get_filename_component(name ${src} NAME_WE)
+  set(spv ${SHADER_OUT_DIR}/${name}.spv)
+  add_custom_command(
+    OUTPUT ${spv}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUT_DIR}
+    COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -I ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${src} -o ${spv}
+    DEPENDS ${src} ${SHADER_INCLUDES}
+    COMMENT "glslc ${name}.comp"
+    VERBATIM)
+  list(APPEND SPV_FILES ${spv})
+endforeach()
+add_custom_target(shaders ALL DEPENDS ${SPV_FILES})
+
+# ---------------------------------------------------------------------------
+# Core library
+# ---------------------------------------------------------------------------
+add_library(qwen4core STATIC
+  src/vk/context.cpp
+  src/vk/buffer.cpp
+  src/vk/pipeline.cpp
+  src/vk/commands.cpp
+)
+target_include_directories(qwen4core PUBLIC src)
+target_link_libraries(qwen4core PUBLIC Vulkan::Vulkan)
+target_compile_definitions(qwen4core PUBLIC QWEN4_SHADER_DIR="${SHADER_OUT_DIR}")
+add_dependencies(qwen4core shaders)
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+add_executable(bench_bandwidth tools/bench_bandwidth.cpp)
+target_link_libraries(bench_bandwidth PRIVATE qwen4core)
