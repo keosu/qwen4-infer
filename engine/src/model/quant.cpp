@@ -20,6 +20,17 @@ struct Push {
     uint32_t up_offset;
 };
 
+// IEEE half bits of a small integer value (|v| < 2048, exactly representable).
+uint16_t half_of_int(int v) {
+    if (v == 0) return 0;
+    const uint16_t sign = v < 0 ? 0x8000 : 0;
+    uint32_t a = (uint32_t)(v < 0 ? -v : v);
+    int e = 0;
+    while ((a >> e) > 1) ++e;                     // a = 1.m * 2^e
+    const uint32_t mant = (a << (10 - e)) & 0x3FF;  // exact for e <= 10
+    return (uint16_t)(sign | ((e + 15) << 10) | mant);
+}
+
 void put64(uint32_t* dst, const uint64_t* src, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         dst[2 * i] = (uint32_t)src[i];
@@ -72,6 +83,9 @@ void Matvec::init(const vkc::Context& ctx) {
     std::memcpy(g + GRID_IQ3S, iq::iq3s_grid, sizeof(iq::iq3s_grid));
     for (int i = 0; i < 16; ++i) g[GRID_KVALUES_IQ4NL + i] = (uint32_t)(int32_t)iq::kvalues_iq4nl[i];
     put64(g + GRID_IQ1S, iq::iq1s_grid, 2048);
+    for (int b = 0; b < 256; ++b)
+        g[GRID_IQ4NL_PAIRS + b] = half_of_int(iq::kvalues_iq4nl[b & 15]) |
+                                  ((uint32_t)half_of_int(iq::kvalues_iq4nl[b >> 4]) << 16);
 }
 
 void Matvec::destroy(const vkc::Context& ctx) {
