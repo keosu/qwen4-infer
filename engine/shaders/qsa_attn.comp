@@ -1,0 +1,49 @@
+#version 450
+// Attention of one query token over the first n = params[1] cached tokens
+// (dense: every block is selected while n <= indexer top-k, which is the only
+// case supported so far). Workgroup = one q head; GQA kv head = h / (n_head/n_kv).
+//   out[h] = softmax(q.K / sqrt(D)) V  *  sigmoid(gate[h])
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;   // = head_dim
+layout(constant_id = 0) const uint MAX_CTX = 2048;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer KC { float kc[]; };
+layout(std430, binding = 2) readonly buffer VC { float vc[]; };
+layout(std430, binding = 3) readonly buffer QG { float qg[]; };   // gate = second half of each head
+layout(std430, binding = 4) writeonly buffer Out { float o[]; };
+layout(std430, binding = 5) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push { uint head_dim, n_head, n_kv; } pc;
+
+shared float qsh[256];
+shared float score[MAX_CTX];
+
+void main() {
+    const uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, D = pc.head_dim;
+    const uint kvh = h / (pc.n_head / pc.n_kv);
+    const uint n = min(params[1], MAX_CTX);
+    qsh[tid] = q[h * D + tid];
+    barrier();
+
+    const float inv = inversesqrt(float(D));
+    float m = -3.402823e38;
+    for (uint t = tid; t < n; t += 256) {
+        const uint kb = (t * pc.n_kv + kvh) * D;
+        float s = 0.0;
+        for (uint d = 0; d < D; ++d) s += qsh[d] * kc[kb + d];
+        s *= inv;
+        score[t] = s;
+        m = max(m, s);
+    }
+    m = wg_max(m);
+    float sum = 0.0;
+    for (uint t = tid; t < n; t += 256) {
+        const float e = exp(score[t] - m);
+        score[t] = e;
+        sum += e;
+    }
+    sum = wg_sum(sum);   // includes a barrier, so all scores are visible below
+
+    float acc = 0.0;
+    for (uint t = 0; t < n; ++t) acc += score[t] * vc[(t * pc.n_kv + kvh) * D + tid];
+    o[h * D + tid] = acc / sum * sigmoid(qg[h * 2 * D + D + tid]);
+}

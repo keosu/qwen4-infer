@@ -29,6 +29,8 @@ struct Recorder {
                   uint32_t gy = 1, uint32_t gz = 1);
     // Full compute->compute memory barrier (writes visible to later reads).
     void barrier();
+    // Copies src (offset/size in bytes) to dst at dst_offset (debug checkpoints).
+    void copy(const BufferRange& src, const Buffer& dst, VkDeviceSize dst_offset);
     // Writes a timestamp after all previous work; `label` names the interval
     // since the previous timestamp.
     void timestamp(const std::string& label);

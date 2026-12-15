@@ -1,0 +1,16 @@
+#version 450
+// Hyper-connection low-rank step, in place on v = down_inject @ xn (lr + hc values):
+//   v[i] = silu(v[i] / hc)   for i <  lr     (input of hc_up)
+//   v[i] = v[i] / hc         for i >= lr     (the hc inject weights)
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer V { float v[]; };
+layout(push_constant) uniform Push { uint lr, hc; } pc;
+
+void main() {
+    const float inv = 1.0 / float(pc.hc);
+    for (uint i = gl_LocalInvocationID.x; i < pc.lr + pc.hc; i += 256) {
+        const float t = v[i] * inv;
+        v[i] = i < pc.lr ? silu(t) : t;
+    }
+}

@@ -1,0 +1,58 @@
+#version 450
+// PLE n-gram injection for one token (workgroup = one hyper-connection stream s):
+//   key_s   = rmsnorm(key[s]) * norm_key[s]           (key = ple_key @ emb)
+//   query_s = rmsnorm(res[s]) * norm_query[s]
+//   gate_s  = sigmoid(sign(d) * sqrt(max(|d|, 1e-6))),  d = key_s . query_s / sqrt(n)
+//   gated   = value * gate_s                              (value = ple_value @ emb)
+//   normed  = rmsnorm(gated) * norm_conv[s]   -> history ring slot pos % ring
+//   conv    = sum_k w[c][k] * normed(pos - (K-1-k)*D)     (depthwise, dilation D)
+//   res[s] += gated + silu(conv)
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Res { float res[]; };            // [hc][n]
+layout(std430, binding = 1) readonly buffer Key { float key[]; };   // [hc][n]
+layout(std430, binding = 2) readonly buffer Val { float val[]; };   // [n]
+layout(std430, binding = 3) readonly buffer Aux { float aux[]; };   // norm_key, norm_query, norm_conv, conv_w
+layout(std430, binding = 4) buffer Hist { float hist[]; };          // [ring][hc*n]
+layout(std430, binding = 5) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push {
+    uint n, hc, nk_off, nq_off, nc_off, cw_off, K, D, ring;
+    float eps;
+} pc;
+
+void main() {
+    const uint s = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    const uint pos = params[0];
+    const uint base = s * pc.n;
+
+    float kk = 0.0, qq = 0.0;
+    for (uint i = tid; i < pc.n; i += 256) {
+        kk += key[base + i] * key[base + i];
+        qq += res[base + i] * res[base + i];
+    }
+    const float kscale = inversesqrt(wg_sum(kk) / float(pc.n) + pc.eps);
+    const float qscale = inversesqrt(wg_sum(qq) / float(pc.n) + pc.eps);
+
+    float dot_kq = 0.0;
+    for (uint i = tid; i < pc.n; i += 256)
+        dot_kq += key[base + i] * kscale * aux[pc.nk_off + base + i] * res[base + i] * qscale * aux[pc.nq_off + base + i];
+    const float d = wg_sum(dot_kq) * inversesqrt(float(pc.n));
+    const float gate = sigmoid(sign(d) * sqrt(max(abs(d), 1e-6)));
+
+    float gg = 0.0;
+    for (uint i = tid; i < pc.n; i += 256) gg += val[i] * gate * val[i] * gate;
+    const float gscale = inversesqrt(wg_sum(gg) / float(pc.n) + pc.eps);
+
+    const uint row = pc.hc * pc.n;
+    for (uint i = tid; i < pc.n; i += 256) {
+        const uint c = base + i;
+        const float gated = val[i] * gate;
+        hist[(pos % pc.ring) * row + c] = gated * gscale * aux[pc.nc_off + c];
+        float conv = 0.0;
+        for (uint k = 0; k < pc.K; ++k) {
+            const uint back = (pc.K - 1 - k) * pc.D;
+            if (back <= pos) conv += aux[pc.cw_off + c * pc.K + k] * hist[((pos - back) % pc.ring) * row + c];
+        }
+        res[c] += gated + silu(conv);
+    }
+}

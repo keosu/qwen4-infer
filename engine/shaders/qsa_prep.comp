@@ -1,0 +1,50 @@
+#version 450
+// QSA projections post-processing for one token at position pos = params[0]:
+//   workgroups 0..n_head-1          : q head  -> rmsnorm * q_norm, RoPE  -> qout
+//   n_head .. n_head+n_kv-1         : k head  -> rmsnorm * k_norm, RoPE  -> kcache[pos]
+//   n_head+n_kv .. n_head+2*n_kv-1  : v head  -> vcache[pos]
+// RoPE is NEOX style on the first n_rot dims (pairs i, i + n_rot/2).
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;   // = head_dim
+layout(std430, binding = 0) readonly buffer QG { float qg[]; };   // [n_head][2*head_dim] = q | gate
+layout(std430, binding = 1) readonly buffer K { float kin[]; };   // [n_kv][head_dim]
+layout(std430, binding = 2) readonly buffer V { float vin[]; };
+layout(std430, binding = 3) readonly buffer Aux { float aux[]; };  // q_norm, k_norm
+layout(std430, binding = 4) writeonly buffer QO { float qout[]; }; // [n_head][head_dim]
+layout(std430, binding = 5) buffer KC { float kc[]; };            // [ctx][n_kv][head_dim]
+layout(std430, binding = 6) buffer VC { float vc[]; };
+layout(std430, binding = 7) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push {
+    uint head_dim, n_head, n_kv, n_rot, qn_off, kn_off;
+    float rope_base, eps;
+} pc;
+
+shared float buf[256];
+
+float rope(uint d, float pos) {
+    const uint half_rot = pc.n_rot / 2;
+    if (d >= pc.n_rot) return buf[d];
+    const uint i = d % half_rot;
+    const float ang = pos * exp2(-2.0 * float(i) / float(pc.n_rot) * log2(pc.rope_base));
+    const float c = cos(ang), s = sin(ang);
+    return d < half_rot ? buf[d] * c - buf[d + half_rot] * s : buf[d - half_rot] * s + buf[d] * c;
+}
+
+void main() {
+    const uint g = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, D = pc.head_dim;
+    const uint pos = params[0];
+    if (g >= pc.n_head + pc.n_kv) {                       // value head: plain copy
+        const uint h = g - pc.n_head - pc.n_kv;
+        vc[(pos * pc.n_kv + h) * D + d] = vin[h * D + d];
+        return;
+    }
+    const bool is_q = g < pc.n_head;
+    const uint h = is_q ? g : g - pc.n_head;
+    const float v = is_q ? qg[h * 2 * D + d] : kin[h * D + d];
+    const float scale = inversesqrt(wg_sum(v * v) / float(D) + pc.eps);
+    buf[d] = v * scale * aux[(is_q ? pc.qn_off : pc.kn_off) + d];
+    barrier();
+    const float r = rope(d, float(pos));
+    if (is_q) qout[h * D + d] = r;
+    else kc[(pos * pc.n_kv + h) * D + d] = r;
+}

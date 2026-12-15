@@ -1,0 +1,14 @@
+#version 450
+// Hyper-connection combine: res[s,i] += 2 * sigmoid(inject[s]) * out[i].
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Res { float res[]; };
+layout(std430, binding = 1) readonly buffer Out { float o[]; };
+layout(std430, binding = 2) readonly buffer Inj { float inj[]; };
+layout(push_constant) uniform Push { uint n, hc, inj_off; } pc;
+
+void main() {
+    const uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.n * pc.hc) return;
+    res[t] += 2.0 * sigmoid(inj[pc.inj_off + t / pc.n]) * o[t % pc.n];
+}

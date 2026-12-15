@@ -68,6 +68,12 @@ void Recorder::barrier() {
                          &mb, 0, nullptr, 0, nullptr);
 }
 
+void Recorder::copy(const BufferRange& src, const Buffer& dst, VkDeviceSize dst_offset) {
+    VkDeviceSize size = src.size == VK_WHOLE_SIZE ? src.buffer->size - src.offset : src.size;
+    VkBufferCopy region{src.offset, dst_offset, size};
+    vkCmdCopyBuffer(cmd, src.buffer->buffer, dst.buffer, 1, &region);
+}
+
 void Recorder::timestamp(const std::string& label) {
     if (!queries || timestamp_labels.size() >= max_timestamps)
         throw std::runtime_error("timestamp pool too small");

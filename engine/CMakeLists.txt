@@ -47,6 +47,8 @@ add_library(qwen4core STATIC
   src/gguf/gguf.cpp
   src/model/config.cpp
   src/model/quant.cpp
+  src/model/weights.cpp
+  src/model/qwen4.cpp
 )
 target_include_directories(qwen4core PUBLIC src shaders)
 target_link_libraries(qwen4core PUBLIC Vulkan::Vulkan)
@@ -58,6 +60,9 @@ add_dependencies(qwen4core shaders)
 # ---------------------------------------------------------------------------
 add_executable(bench_bandwidth tools/bench_bandwidth.cpp)
 target_link_libraries(bench_bandwidth PRIVATE qwen4core)
+
+add_executable(run_tokens tools/run_tokens.cpp)
+target_link_libraries(run_tokens PRIVATE qwen4core)
 
 add_executable(inspect_model tools/inspect_model.cpp)
 target_link_libraries(inspect_model PRIVATE qwen4core)
