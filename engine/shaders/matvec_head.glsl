@@ -57,5 +57,8 @@ vec4 s8x4(uint w) {
 vec4 sign4(uint bits) {
     return vec4(1.0) - 2.0 * vec4(bits & 1u, (bits >> 1) & 1u, (bits >> 2) & 1u, (bits >> 3) & 1u);
 }
+// ggml ksigns_iq2xs: a 7-bit sign index plus its parity as the 8th sign bit
+// (computed instead of looked up: saves a dependent memory read)
+uint ksign(uint s7) { return s7 | ((uint(bitCount(s7)) & 1u) << 7); }
 // byte j (0..7) of the 8 bytes held in words (lo, hi)
 uint byte8(uint lo, uint hi, uint j) { return ((j < 4u ? lo : hi) >> (8u * (j & 3u))) & 0xFFu; }

@@ -9,7 +9,7 @@ float dot32(uint blk, uint sub, uint xb4) {
     float s = 0.0;
     [[unroll]] for (uint l = 0; l < 4; ++l) {
         const uint idx = (a0 >> (8 * l)) & 0xFFu;
-        const uint sg = grid[GRID_KSIGNS + ((a1 >> (7 * l)) & 127u)];
+        const uint sg = ksign(((a1 >> (7 * l)) & 127u));
         s += dot(u8x4(grid[GRID_IQ2XXS + 2 * idx]) * sign4(sg), x4[xb4 + 2 * l]);
         s += dot(u8x4(grid[GRID_IQ2XXS + 2 * idx + 1]) * sign4(sg >> 4), x4[xb4 + 2 * l + 1]);
     }

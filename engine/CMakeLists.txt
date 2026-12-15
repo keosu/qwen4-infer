@@ -73,3 +73,6 @@ target_link_libraries(inspect_model PRIVATE qwen4core)
 # ---------------------------------------------------------------------------
 add_executable(test_matvec tests/test_matvec.cpp)
 target_link_libraries(test_matvec PRIVATE qwen4core)
+
+add_executable(bench_matvec tools/bench_matvec.cpp)
+target_link_libraries(bench_matvec PRIVATE qwen4core)

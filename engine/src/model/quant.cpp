@@ -4,12 +4,17 @@
 #include "model/iq_tables.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace qwen4 {
 
 namespace {
-constexpr uint32_t kSubgroup = 64;  // one wave64 subgroup per workgroup
+// One subgroup per workgroup; QWEN4_MV_WAVE=32 selects wave32 (tuning experiments).
+const uint32_t kSubgroup = [] {
+    const char* e = std::getenv("QWEN4_MV_WAVE");
+    return e ? (uint32_t)std::atoi(e) : 64u;
+}();
 
 // Must match `Push` in shaders/matvec_head.glsl.
 struct Push {
@@ -24,9 +29,14 @@ void put64(uint32_t* dst, const uint64_t* src, size_t n) {
     }
 }
 
-// Enough rows per workgroup that the 64 threads get >= 2 sub-blocks each.
+// Enough rows per workgroup that each of the 64 threads gets `items` sub-blocks
+// (QWEN4_MV_ITEMS overrides the default for tuning experiments).
 uint32_t rows_per_workgroup(uint32_t K) {
-    return std::clamp(2 * kSubgroup / std::max(K / 32, 1u), 1u, 8u);
+    static const uint32_t items = [] {
+        const char* e = std::getenv("QWEN4_MV_ITEMS");
+        return e ? (uint32_t)std::atoi(e) : 1u;
+    }();
+    return std::clamp(items * kSubgroup / std::max(K / 32, 1u), 1u, 32u);
 }
 }  // namespace
 
