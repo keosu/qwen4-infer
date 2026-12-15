@@ -43,7 +43,7 @@ int main() {
         for (uint32_t sg : {32u, 64u}) {
             for (uint32_t wg : {64u, 256u, 1024u}) {
                 Pipeline p = Pipeline::create(ctx, {"bench_read.spv", 2, sizeof(Push), {wg}, sg});
-                VkDescriptorSet set = dpool.bind(ctx, p, {&src, &dst});
+                VkDescriptorSet set = dpool.bind(ctx, p, {src, dst});
                 for (uint32_t groups : {256u, 1024u, 4096u}) {
                     Push pc{0, kVec4};
                     rec.begin(ctx);
@@ -71,7 +71,7 @@ int main() {
     Buffer src = Buffer::create(ctx, kBytes, MemKind::DeviceLocal);
     std::memset(src.mapped, 0x5a, kBytes);
     Pipeline p = Pipeline::create(ctx, {"bench_read.spv", 2, sizeof(Push), {256}, 64});
-    VkDescriptorSet set = dpool.bind(ctx, p, {&src, &dst});
+    VkDescriptorSet set = dpool.bind(ctx, p, {src, dst});
     for (uint32_t bytes : {64u << 10, 256u << 10, 512u << 10, 2u << 20, 8u << 20}) {
         const int n = 256;
         uint32_t vec4 = bytes / 16;

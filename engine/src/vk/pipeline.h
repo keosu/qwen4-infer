@@ -35,12 +35,23 @@ struct Pipeline {
 // A pool that hands out descriptor sets binding whole buffers to a pipeline's
 // bindings in order. Sets live until the pool is destroyed (decode steps are
 // recorded once and replayed, so sets are never freed individually).
+// A range of a buffer bound to one shader binding. Weights live as ranges
+// inside a few large arena buffers; activations usually bind whole buffers.
+struct BufferRange {
+    const Buffer* buffer = nullptr;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = VK_WHOLE_SIZE;
+
+    BufferRange() = default;
+    BufferRange(const Buffer& b) : buffer(&b) {}  // NOLINT: whole buffer, implicit on purpose
+    BufferRange(const Buffer& b, VkDeviceSize off, VkDeviceSize sz) : buffer(&b), offset(off), size(sz) {}
+};
+
 struct DescriptorPool {
     VkDescriptorPool pool = VK_NULL_HANDLE;
 
     static DescriptorPool create(const Context& ctx, uint32_t max_sets, uint32_t max_buffers);
-    VkDescriptorSet bind(const Context& ctx, const Pipeline& p,
-                         const std::vector<const Buffer*>& buffers);
+    VkDescriptorSet bind(const Context& ctx, const Pipeline& p, const std::vector<BufferRange>& ranges);
     void destroy(const Context& ctx);
 };
 

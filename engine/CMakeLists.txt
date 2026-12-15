@@ -30,6 +30,8 @@ add_library(qwen4core STATIC
   src/vk/buffer.cpp
   src/vk/pipeline.cpp
   src/vk/commands.cpp
+  src/gguf/gguf.cpp
+  src/model/config.cpp
 )
 target_include_directories(qwen4core PUBLIC src)
 target_link_libraries(qwen4core PUBLIC Vulkan::Vulkan)
@@ -41,3 +43,6 @@ add_dependencies(qwen4core shaders)
 # ---------------------------------------------------------------------------
 add_executable(bench_bandwidth tools/bench_bandwidth.cpp)
 target_link_libraries(bench_bandwidth PRIVATE qwen4core)
+
+add_executable(inspect_model tools/inspect_model.cpp)
+target_link_libraries(inspect_model PRIVATE qwen4core)

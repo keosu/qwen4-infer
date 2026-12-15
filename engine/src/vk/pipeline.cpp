@@ -93,7 +93,7 @@ DescriptorPool DescriptorPool::create(const Context& ctx, uint32_t max_sets, uin
 }
 
 VkDescriptorSet DescriptorPool::bind(const Context& ctx, const Pipeline& p,
-                                     const std::vector<const Buffer*>& buffers) {
+                                     const std::vector<BufferRange>& buffers) {
     if (buffers.size() != p.num_buffers)
         throw std::runtime_error(p.name + ": wrong number of buffers");
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -106,7 +106,7 @@ VkDescriptorSet DescriptorPool::bind(const Context& ctx, const Pipeline& p,
     std::vector<VkDescriptorBufferInfo> infos(buffers.size());
     std::vector<VkWriteDescriptorSet> writes(buffers.size());
     for (size_t i = 0; i < buffers.size(); ++i) {
-        infos[i] = {buffers[i]->buffer, 0, VK_WHOLE_SIZE};
+        infos[i] = {buffers[i].buffer->buffer, buffers[i].offset, buffers[i].size};
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         writes[i].dstSet = set;
         writes[i].dstBinding = (uint32_t)i;
