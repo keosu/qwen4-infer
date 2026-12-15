@@ -8,9 +8,9 @@
 //   0. optionally defines SHMEM_BASE / SHMEM_WORDS (a codebook range of the grid
 //      buffer copied to shared memory; decoders read codebooks via gridw()),
 //   2. defines BLOCK_ELEMS / BLOCK_BYTES (repacked size) and
-//        float dot32(uint blk, uint sub, uint xb4)
+//        float dot32(uint blk, uint sub)
 //      = dot product of the 32 weights of sub-block `sub` of the block starting
-//        at byte `blk` with the 8 vec4 x4[xb4 .. xb4+7],
+//        at byte `blk` with this thread's 32 x values xs[0..7] (vec4),
 //   3. includes matvec_main.glsl.
 //
 // Compiled twice: plain, and with -DMUL_MAT_ID (MoE): workgroup row y = slot,
@@ -50,6 +50,10 @@ uint gridw(uint i) { return sgrid[i - SHMEM_BASE]; }
 #else
 uint gridw(uint i) { return grid[i]; }
 #endif
+
+// This thread's 32 x values (8 vec4), loaded once by matvec_main.glsl and
+// reused for every row the thread computes.
+vec4 xs[8];
 
 // ---- weight access --------------------------------------------------------------
 uint w32(uint o) { return wq[o >> 2]; }                                   // o 4-byte aligned

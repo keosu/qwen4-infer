@@ -6,7 +6,7 @@
 #include "kquant_scales.glsl"
 #define BLOCK_ELEMS 256
 #define BLOCK_BYTES 144
-float dot32(uint blk, uint sub, uint xb4) {
+float dot32(uint blk, uint sub) {
     float sc, m;
     scale_min_k4(sub, blk + 4, sc, m);
     const vec2 dm = unpackHalf2x16(w32(blk));
@@ -14,7 +14,7 @@ float dot32(uint blk, uint sub, uint xb4) {
     const uint shift = (sub & 1u) * 4;
     float sq = 0.0, sx = 0.0;
     [[unroll]] for (uint v = 0; v < 8; ++v) {
-        const vec4 xv = x4[xb4 + v];
+        const vec4 xv = xs[v];
         sq += dot(u8x4((w32(qs + 4 * v) >> shift) & 0x0F0F0F0Fu), xv);
         sx += xv.x + xv.y + xv.z + xv.w;
     }

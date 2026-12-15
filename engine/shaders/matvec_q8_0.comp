@@ -3,9 +3,9 @@
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 32
 #define BLOCK_BYTES 36
-float dot32(uint blk, uint sub, uint xb4) {
+float dot32(uint blk, uint sub) {
     float s = 0.0;
-    [[unroll]] for (uint v = 0; v < 8; ++v) s += dot(s8x4(w32(blk + 4 + 4 * v)), x4[xb4 + v]);
+    [[unroll]] for (uint v = 0; v < 8; ++v) s += dot(s8x4(w32(blk + 4 + 4 * v)), xs[v]);
     return f16_lo(blk) * s;
 }
 #include "matvec_main.glsl"

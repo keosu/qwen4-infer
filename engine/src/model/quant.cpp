@@ -38,13 +38,25 @@ void put64(uint32_t* dst, const uint64_t* src, size_t n) {
     }
 }
 
-// One thread per 32-element sub-block: a workgroup covers 256 / (K/32) rows.
-// K/32 must be a power of two <= 256 (true for every matrix of this model).
-uint32_t rows_per_workgroup(uint32_t K) {
+// Rows per thread (x reuse): one value for dense matvecs, one for the MoE
+// variants; QWEN4_MV_ROWS_DENSE / QWEN4_MV_ROWS_MOE override them for tuning.
+uint32_t env_or(const char* name, uint32_t def) {
+    const char* e = std::getenv(name);
+    return e ? (uint32_t)std::atoi(e) : def;
+}
+uint32_t rows_per_thread(Matvec::Variant v) {
+    static const uint32_t dense = env_or("QWEN4_MV_ROWS_DENSE", 2);
+    static const uint32_t moe = env_or("QWEN4_MV_ROWS_MOE", 1);
+    return v == Matvec::Variant::Plain ? dense : moe;
+}
+
+// One thread per 32-element sub-block and ROWS rows: a workgroup covers
+// (256 / (K/32)) * ROWS rows. K/32 must be a power of two <= 256.
+uint32_t rows_per_workgroup(uint32_t K, uint32_t rows_per_thr) {
     const uint32_t subs = K / 32;
     if (K % 32 || subs == 0 || subs > kWorkgroup || (subs & (subs - 1)))
         throw std::runtime_error("matvec: K=" + std::to_string(K) + " not supported");
-    return kWorkgroup / subs;
+    return kWorkgroup / subs * rows_per_thr;
 }
 }  // namespace
 
@@ -98,14 +110,15 @@ const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, Var
     auto key = std::make_pair(t, v);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
-    vkc::PipelineDesc d{shader_for(t, v), v == Variant::Plain ? 4u : 5u, sizeof(Push), {}, kSubgroup};
+    vkc::PipelineDesc d{shader_for(t, v), v == Variant::Plain ? 4u : 5u, sizeof(Push), {rows_per_thread(v)},
+                        kSubgroup};
     return pipelines_.emplace(key, vkc::Pipeline::create(ctx, d)).first->second;
 }
 
 void Matvec::record(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                     const QMatrix& w, const vkc::BufferRange& x, uint32_t x_off,
                     const vkc::BufferRange& y, uint32_t y_off) {
-    const uint32_t rows = rows_per_workgroup(w.K);
+    const uint32_t rows = rows_per_workgroup(w.K, rows_per_thread(Variant::Plain));
     const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::Plain);
     VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_)});
     Push pc{w.K, w.N, 0, x_off, y_off, 0, 0, 0, 0, 0};
@@ -116,7 +129,7 @@ void Matvec::record_id(const vkc::Context& ctx, vkc::Recorder& rec, vkc::Descrip
                        const QMatrix& w, const vkc::BufferRange& ids, uint32_t ids_off, uint32_t n_slots,
                        const vkc::BufferRange& x, uint32_t x_off, uint32_t x_stride,
                        const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride) {
-    const uint32_t rows = rows_per_workgroup(w.K);
+    const uint32_t rows = rows_per_workgroup(w.K, rows_per_thread(Variant::Ids));
     const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::Ids);
     VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_), ids});
     Push pc{w.K, w.N, 0, x_off, y_off, w.expert_stride, ids_off, x_stride, y_stride, 0};
@@ -129,7 +142,7 @@ void Matvec::record_gate_up(const vkc::Context& ctx, vkc::Recorder& rec, vkc::De
     if (gate.type != up.type || gate.K != up.K || gate.N != up.N || gate.data.buffer != up.data.buffer ||
         up.data.offset != gate.data.offset + gate.data.size || gate.K / 32 > kSubgroup)
         throw std::runtime_error("record_gate_up: gate/up must be same-shaped, adjacent, K <= 2048");
-    const uint32_t rows = rows_per_workgroup(gate.K);
+    const uint32_t rows = rows_per_workgroup(gate.K, rows_per_thread(Variant::GateUp));
     const vkc::Pipeline& p = pipeline(ctx, gate.type, Variant::GateUp);
     const vkc::BufferRange both(*gate.data.buffer, gate.data.offset, gate.data.size + up.data.size);
     VkDescriptorSet set = pool.bind(ctx, p, {both, x, y, vkc::BufferRange(grids_), ids});

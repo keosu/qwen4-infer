@@ -1,9 +1,12 @@
 // Generic matvec driver.
 //
-// A workgroup has WG = 256 threads; every thread computes exactly one 32-element
-// sub-block: thread t -> row r = t / subs, sub-block s = t % subs, where
-// subs = K/32 (a power of two <= 256, checked on the host), so a workgroup
-// covers 256/subs consecutive rows.
+// A workgroup has WG = 256 threads. With subs = K/32 sub-blocks per row (a
+// power of two <= 256, checked on the host), thread t owns sub-block
+// s = t % subs and a group of ROWS consecutive rows:
+//     rows  base + (t / subs) * ROWS + k,   k = 0 .. ROWS-1
+// It loads its 32 x values once (xs[]) and reuses them for all ROWS rows, so x
+// traffic drops by ROWS and each thread has ROWS independent dot products in
+// flight. A workgroup covers (256 / subs) * ROWS rows.
 //
 // Codebooks (if the type defines SHMEM_BASE / SHMEM_WORDS) are copied into
 // shared memory once per workgroup; decoders read them through gridw().
@@ -15,7 +18,21 @@
 #define SUBS_PER_BLOCK (BLOCK_ELEMS / 32)
 #define WG 256
 
-shared float red_sh[WG / 32];
+layout(constant_id = 0) const uint ROWS = 1;  // rows per thread
+
+shared float red_sh[ROWS * (WG / 32)];
+
+float cluster_sum(float v, uint subs) {
+    switch (subs) {  // cluster sizes must be compile-time constants
+        case 1: return v;
+        case 2: return subgroupClusteredAdd(v, 2);
+        case 4: return subgroupClusteredAdd(v, 4);
+        case 8: return subgroupClusteredAdd(v, 8);
+        case 16: return subgroupClusteredAdd(v, 16);
+        case 32: return subgroupClusteredAdd(v, 32);
+        default: return subgroupAdd(v);
+    }
+}
 
 void main() {
 #ifdef SHMEM_WORDS
@@ -24,9 +41,8 @@ void main() {
 #endif
     const uint t = gl_LocalInvocationID.x;
     const uint subs = pc.K / 32;
-    const uint rows_per_wg = WG / subs;
-    const uint row = gl_WorkGroupID.x * rows_per_wg + t / subs;
     const uint s = t % subs;
+    const uint row0 = gl_WorkGroupID.x * (WG / subs) * ROWS + (t / subs) * ROWS;
     const uint row_bytes = (pc.K / BLOCK_ELEMS) * BLOCK_BYTES;
 
 #ifdef MUL_MAT_ID
@@ -40,53 +56,58 @@ void main() {
     const uint y_base = pc.y_offset;
 #endif
 
-    float v = 0.0;
+    const uint xb4 = (x_base + s * 32) >> 2;
+    [[unroll]] for (uint i = 0; i < 8; ++i) xs[i] = x4[xb4 + i];
+
+    const uint blk_in_row = (s / SUBS_PER_BLOCK) * BLOCK_BYTES, sub = s % SUBS_PER_BLOCK;
+    float v[ROWS];
 #ifdef GATE_UP
-    // Fused MoE gate+up: the up matrix follows the gate matrix at pc.up_offset
-    // bytes; both use the same x. Output = silu(gate . x) * (up . x).
-    float vu = 0.0;
+    // Fused MoE gate+up: the up matrices follow the gate matrices at
+    // pc.up_offset bytes; output = silu(gate . x) * (up . x).
+    float vu[ROWS];
 #endif
-    if (row < pc.N) {
-        const uint blk = w_base + row * row_bytes + (s / SUBS_PER_BLOCK) * BLOCK_BYTES;
-        v = dot32(blk, s % SUBS_PER_BLOCK, (x_base + s * 32) >> 2);
+    [[unroll]] for (uint k = 0; k < ROWS; ++k) {
+        v[k] = 0.0;
 #ifdef GATE_UP
-        vu = dot32(blk + pc.up_offset, s % SUBS_PER_BLOCK, (x_base + s * 32) >> 2);
+        vu[k] = 0.0;
 #endif
+        if (row0 + k < pc.N) {
+            const uint blk = w_base + (row0 + k) * row_bytes + blk_in_row;
+            v[k] = dot32(blk, sub);
+#ifdef GATE_UP
+            vu[k] = dot32(blk + pc.up_offset, sub);
+#endif
+        }
     }
 
-    if (subs <= gl_SubgroupSize) {
-        switch (subs) {  // cluster sizes must be compile-time constants
-            case 1: break;
-            case 2: v = subgroupClusteredAdd(v, 2); break;
-            case 4: v = subgroupClusteredAdd(v, 4); break;
-            case 8: v = subgroupClusteredAdd(v, 8); break;
-            case 16: v = subgroupClusteredAdd(v, 16); break;
-            case 32: v = subgroupClusteredAdd(v, 32); break;
-            default: v = subgroupAdd(v); break;
-        }
+    [[unroll]] for (uint k = 0; k < ROWS; ++k) {
+        const uint row = row0 + k;
+        float sum;
 #ifdef GATE_UP
-        switch (subs) {
-            case 1: break;
-            case 2: vu = subgroupClusteredAdd(vu, 2); break;
-            case 4: vu = subgroupClusteredAdd(vu, 4); break;
-            case 8: vu = subgroupClusteredAdd(vu, 8); break;
-            case 16: vu = subgroupClusteredAdd(vu, 16); break;
-            case 32: vu = subgroupClusteredAdd(vu, 32); break;
-            default: vu = subgroupAdd(vu); break;
-        }
-        if (s == 0 && row < pc.N) y[y_base + row] = v / (1.0 + exp(-v)) * vu;
-#else
-        if (s == 0 && row < pc.N) y[y_base + row] = v;
+        float sum_u;
 #endif
-    } else {
-        v = subgroupAdd(v);
-        if (subgroupElect()) red_sh[gl_SubgroupID] = v;
-        barrier();
+        if (subs <= gl_SubgroupSize) {
+            sum = cluster_sum(v[k], subs);
+#ifdef GATE_UP
+            sum_u = cluster_sum(vu[k], subs);
+#endif
+        } else {  // a row spans several subgroups (GATE_UP never takes this path)
+            const float part = subgroupAdd(v[k]);
+            if (subgroupElect()) red_sh[k * (WG / 32) + gl_SubgroupID] = part;
+            barrier();
+            sum = 0.0;
+            const uint per_row = subs / gl_SubgroupSize, first = (gl_SubgroupID / per_row) * per_row;
+            for (uint i = 0; i < per_row; ++i) sum += red_sh[k * (WG / 32) + first + i];
+#ifdef GATE_UP
+            sum_u = 0.0;
+#endif
+        }
         if (s == 0 && row < pc.N) {
-            const uint per_row = subs / gl_SubgroupSize, first = gl_SubgroupID;
-            float sum = 0.0;
-            for (uint k = 0; k < per_row; ++k) sum += red_sh[first + k];
+#ifdef GATE_UP
+            y[y_base + row] = sum / (1.0 + exp(-sum)) * sum_u;
+#else
             y[y_base + row] = sum;
+#endif
         }
     }
 }

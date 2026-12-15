@@ -3,11 +3,11 @@
 #include "matvec_head.glsl"
 #define BLOCK_ELEMS 32
 #define BLOCK_BYTES 128
-float dot32(uint blk, uint sub, uint xb4) {
+float dot32(uint blk, uint sub) {
     float s = 0.0;
     [[unroll]] for (uint v = 0; v < 8; ++v) {
         const uint o = blk + 16 * v;
-        s += dot(uintBitsToFloat(uvec4(w32(o), w32(o + 4), w32(o + 8), w32(o + 12))), x4[xb4 + v]);
+        s += dot(uintBitsToFloat(uvec4(w32(o), w32(o + 4), w32(o + 8), w32(o + 12))), xs[v]);
     }
     return s;
 }
