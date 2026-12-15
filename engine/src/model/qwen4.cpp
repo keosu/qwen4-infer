@@ -4,6 +4,7 @@
 #include <chrono>
 #include <map>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace qwen4 {
@@ -406,6 +407,9 @@ void Model::record() {
         checkpoint("hc_mixed" + sfx, b.x, n);
         const uint32_t used = c.n_expert_used, ff = c.n_ff_expert;
         mv(L.router, b.x, b.router);
+        // The F32 router runs alone: overlapped with the shared-expert matvecs
+        // the whole stage was ~1 ms/token slower (measured).
+        if (!std::getenv("QWEN4_NO_ROUTER_BARRIER")) rec_.barrier();
         mv(L.sh_gate, b.x, b.sg);
         mv(L.gate_sh, b.x, b.shg);
         mv(L.up_sh, b.x, b.shu);
