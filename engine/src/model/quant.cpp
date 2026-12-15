@@ -11,8 +11,10 @@ namespace qwen4 {
 namespace {
 constexpr uint32_t kSubgroup = 64;  // one wave64 subgroup per workgroup
 
+// Must match `Push` in shaders/matvec_head.glsl.
 struct Push {
     uint32_t K, N, w_offset, x_offset, y_offset;
+    uint32_t expert_stride, ids_offset, x_stride, y_stride;
 };
 
 void put64(uint32_t* dst, const uint64_t* src, size_t n) {
@@ -21,27 +23,34 @@ void put64(uint32_t* dst, const uint64_t* src, size_t n) {
         dst[2 * i + 1] = (uint32_t)(src[i] >> 32);
     }
 }
+
+// Enough rows per workgroup that the 64 threads get >= 2 sub-blocks each.
+uint32_t rows_per_workgroup(uint32_t K) {
+    return std::clamp(2 * kSubgroup / std::max(K / 32, 1u), 1u, 8u);
+}
 }  // namespace
 
-const char* Matvec::shader_for(gguf::Type t) {
+std::string Matvec::shader_for(gguf::Type t, bool with_ids) {
     using gguf::Type;
+    const char* base = nullptr;
     switch (t) {
-        case Type::F32: return "matvec_f32.spv";
-        case Type::BF16: return "matvec_bf16.spv";
-        case Type::Q8_0: return "matvec_q8_0.spv";
-        case Type::Q4_K: return "matvec_q4_k.spv";
-        case Type::Q5_K: return "matvec_q5_k.spv";
-        case Type::Q6_K: return "matvec_q6_k.spv";
-        case Type::IQ4_XS: return "matvec_iq4_xs.spv";
-        case Type::IQ2_XXS: return "matvec_iq2_xxs.spv";
-        case Type::IQ2_XS: return "matvec_iq2_xs.spv";
-        case Type::IQ2_S: return "matvec_iq2_s.spv";
-        case Type::IQ3_XXS: return "matvec_iq3_xxs.spv";
-        case Type::IQ3_S: return "matvec_iq3_s.spv";
-        case Type::IQ1_M: return "matvec_iq1_m.spv";
-        default: break;
+        case Type::F32: base = "matvec_f32"; break;
+        case Type::BF16: base = "matvec_bf16"; break;
+        case Type::Q8_0: base = "matvec_q8_0"; break;
+        case Type::Q4_K: base = "matvec_q4_k"; break;
+        case Type::Q5_K: base = "matvec_q5_k"; break;
+        case Type::Q6_K: base = "matvec_q6_k"; break;
+        case Type::IQ4_XS: base = "matvec_iq4_xs"; break;
+        case Type::IQ2_XXS: base = "matvec_iq2_xxs"; break;
+        case Type::IQ2_XS: base = "matvec_iq2_xs"; break;
+        case Type::IQ2_S: base = "matvec_iq2_s"; break;
+        case Type::IQ3_XXS: base = "matvec_iq3_xxs"; break;
+        case Type::IQ3_S: base = "matvec_iq3_s"; break;
+        case Type::IQ1_M: base = "matvec_iq1_m"; break;
+        default:
+            throw std::runtime_error(std::string("no matvec kernel for ") + gguf::type_info(t).name);
     }
-    throw std::runtime_error(std::string("no matvec kernel for ") + gguf::type_info(t).name);
+    return std::string(base) + (with_ids ? "_id.spv" : ".spv");
 }
 
 void Matvec::init(const vkc::Context& ctx) {
@@ -64,24 +73,33 @@ void Matvec::destroy(const vkc::Context& ctx) {
     grids_.destroy(ctx);
 }
 
-const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, uint32_t rows) {
-    auto key = std::make_pair(t, rows);
+const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, uint32_t rows, bool ids) {
+    auto key = std::make_tuple(t, rows, ids);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
-    vkc::PipelineDesc d{shader_for(t), 4, sizeof(Push), {kSubgroup, rows}, kSubgroup};
+    vkc::PipelineDesc d{shader_for(t, ids), ids ? 5u : 4u, sizeof(Push), {kSubgroup, rows}, kSubgroup};
     return pipelines_.emplace(key, vkc::Pipeline::create(ctx, d)).first->second;
 }
 
 void Matvec::record(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                     const QMatrix& w, const vkc::BufferRange& x, uint32_t x_off,
                     const vkc::BufferRange& y, uint32_t y_off) {
-    // Enough rows per workgroup that the 64 threads have >= 2 sub-blocks each.
-    const uint32_t subs = w.K / 32;
-    const uint32_t rows = std::clamp(2 * kSubgroup / std::max(subs, 1u), 1u, 8u);
-    const vkc::Pipeline& p = pipeline(ctx, w.type, rows);
+    const uint32_t rows = rows_per_workgroup(w.K);
+    const vkc::Pipeline& p = pipeline(ctx, w.type, rows, false);
     VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_)});
-    Push pc{w.K, w.N, 0, x_off, y_off};
+    Push pc{w.K, w.N, 0, x_off, y_off, 0, 0, 0, 0};
     rec.dispatch(p, set, &pc, (w.N + rows - 1) / rows);
+}
+
+void Matvec::record_id(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
+                       const QMatrix& w, const vkc::BufferRange& ids, uint32_t ids_off, uint32_t n_slots,
+                       const vkc::BufferRange& x, uint32_t x_off, uint32_t x_stride,
+                       const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride) {
+    const uint32_t rows = rows_per_workgroup(w.K);
+    const vkc::Pipeline& p = pipeline(ctx, w.type, rows, true);
+    VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_), ids});
+    Push pc{w.K, w.N, 0, x_off, y_off, w.expert_stride, ids_off, x_stride, y_stride};
+    rec.dispatch(p, set, &pc, (w.N + rows - 1) / rows, n_slots);
 }
 
 }  // namespace qwen4

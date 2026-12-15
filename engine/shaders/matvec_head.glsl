@@ -7,6 +7,9 @@
 //      = dot product of the 32 weights of sub-block `sub` of the block starting
 //        at byte `blk` of the weight buffer with x[xb .. xb+31],
 //   3. includes matvec_main.glsl.
+//
+// Compiled twice: plain, and with -DMUL_MAT_ID (MoE): workgroup row y = slot,
+// the expert of each slot is read from the `ids` buffer on the GPU.
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -21,13 +24,20 @@ layout(std430, binding = 0) readonly buffer Weights { uint8_t wq[]; };
 layout(std430, binding = 1) readonly buffer X { float x[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Grids { uint grid[]; };
+#ifdef MUL_MAT_ID
+layout(std430, binding = 4) readonly buffer Ids { uint ids[]; };
+#endif
 
 layout(push_constant) uniform Push {
-    uint K;           // columns (input features)
-    uint N;           // rows (output features)
-    uint w_offset;    // byte offset of row 0 inside the weight binding
-    uint x_offset;    // float offset of x
-    uint y_offset;    // float offset of y
+    uint K;              // columns (input features)
+    uint N;              // rows (output features)
+    uint w_offset;       // byte offset of row 0 (of expert 0) inside the weight binding
+    uint x_offset;       // float offset of x
+    uint y_offset;       // float offset of y
+    uint expert_stride;  // MUL_MAT_ID: bytes per expert matrix
+    uint ids_offset;     // MUL_MAT_ID: first id in `ids`
+    uint x_stride;       // MUL_MAT_ID: floats between the x of consecutive slots (0 = shared x)
+    uint y_stride;       // MUL_MAT_ID: floats between the y of consecutive slots
 } pc;
 
 // ---- byte-level access to the weight buffer ---------------------------------

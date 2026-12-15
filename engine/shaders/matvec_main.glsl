@@ -10,6 +10,17 @@ void main() {
     const uint subs_per_row = pc.K / 32;
     const uint row_bytes = (pc.K / BLOCK_ELEMS) * BLOCK_BYTES;
 
+#ifdef MUL_MAT_ID
+    const uint slot = gl_WorkGroupID.y;
+    const uint w_base = pc.w_offset + ids[pc.ids_offset + slot] * pc.expert_stride;
+    const uint x_base = pc.x_offset + slot * pc.x_stride;
+    const uint y_base = pc.y_offset + slot * pc.y_stride;
+#else
+    const uint w_base = pc.w_offset;
+    const uint x_base = pc.x_offset;
+    const uint y_base = pc.y_offset;
+#endif
+
     float acc[NUM_ROWS];
     [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) acc[r] = 0.0;
 
@@ -18,12 +29,12 @@ void main() {
         const uint s = i % subs_per_row;
         const uint row = row0 + r;
         if (row >= pc.N) continue;
-        const uint blk = pc.w_offset + row * row_bytes + (s / SUBS_PER_BLOCK) * BLOCK_BYTES;
-        acc[r] += dot32(blk, s % SUBS_PER_BLOCK, pc.x_offset + s * 32);
+        const uint blk = w_base + row * row_bytes + (s / SUBS_PER_BLOCK) * BLOCK_BYTES;
+        acc[r] += dot32(blk, s % SUBS_PER_BLOCK, x_base + s * 32);
     }
 
     [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
         const float sum = subgroupAdd(acc[r]);
-        if (gl_LocalInvocationID.x == 0 && row0 + r < pc.N) y[pc.y_offset + row0 + r] = sum;
+        if (gl_LocalInvocationID.x == 0 && row0 + r < pc.N) y[y_base + row0 + r] = sum;
     }
 }

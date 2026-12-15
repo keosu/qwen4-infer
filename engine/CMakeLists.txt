@@ -5,20 +5,34 @@
 # a rebuild of the `shaders` target.
 # ---------------------------------------------------------------------------
 file(GLOB SHADER_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.comp)
-file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl)
+file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.glsl
+                                            ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.h)
 set(SHADER_OUT_DIR ${CMAKE_BINARY_DIR}/shaders)
 set(SPV_FILES "")
-foreach(src ${SHADER_SOURCES})
-  get_filename_component(name ${src} NAME_WE)
+
+# compile_shader(<src> <output name> [defines...])
+function(compile_shader src name)
   set(spv ${SHADER_OUT_DIR}/${name}.spv)
+  set(defs "")
+  foreach(d ${ARGN})
+    list(APPEND defs -D${d})
+  endforeach()
   add_custom_command(
     OUTPUT ${spv}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUT_DIR}
-    COMMAND Vulkan::glslc --target-env=vulkan1.3 -O -I ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${src} -o ${spv}
+    COMMAND Vulkan::glslc --target-env=vulkan1.3 -O ${defs} -I ${CMAKE_CURRENT_SOURCE_DIR}/shaders ${src} -o ${spv}
     DEPENDS ${src} ${SHADER_INCLUDES}
-    COMMENT "glslc ${name}.comp"
+    COMMENT "glslc ${name}"
     VERBATIM)
-  list(APPEND SPV_FILES ${spv})
+  set(SPV_FILES ${SPV_FILES} ${spv} PARENT_SCOPE)
+endfunction()
+
+foreach(src ${SHADER_SOURCES})
+  get_filename_component(name ${src} NAME_WE)
+  compile_shader(${src} ${name})
+  if (name MATCHES "^matvec_")
+    compile_shader(${src} ${name}_id MUL_MAT_ID)   # MoE variant: expert ids read on the GPU
+  endif()
 endforeach()
 add_custom_target(shaders ALL DEPENDS ${SPV_FILES})
 

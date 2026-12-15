@@ -73,6 +73,34 @@ int main(int argc, char** argv) {
         failures += !ok;
         std::printf("%-8s %-32s %6u %6u %12.2e %s\n", type.c_str(), name.c_str(), rows, K, rel,
                     ok ? "ok" : "FAIL");
+
+        // Expert-id variant: the matrix sits in expert slot 1 (slot 0 is zeros);
+        // two slots both select expert 1 and share x -> both outputs must match.
+        {
+            const uint64_t mat = rows * row_bytes;
+            Buffer w2 = Buffer::create(ctx, 2 * mat, MemKind::DeviceLocal);
+            std::memset(w2.mapped, 0, mat);
+            std::memcpy(static_cast<char*>(w2.mapped) + mat, w.mapped, mat);
+            Buffer ids = Buffer::create(ctx, 8, MemKind::DeviceLocal);
+            ids.data<uint32_t>()[0] = ids.data<uint32_t>()[1] = 1;
+            Buffer y2 = Buffer::create(ctx, 2 * rows * 4, MemKind::HostCached);
+            qwen4::QMatrix me{t.type, K, rows, BufferRange(w2), (uint32_t)mat};
+            rec.begin(ctx);
+            mv.record_id(ctx, rec, pool, me, ids, 0, 2, x, 0, 0, y2, 0, rows);
+            rec.end();
+            rec.submit_and_wait(ctx);
+            double err2 = 0;
+            for (uint32_t i = 0; i < 2 * rows; ++i)
+                err2 = std::max(err2, (double)std::fabs(y2.data<float>()[i] - yv[i % rows]));
+            const double rel2 = err2 / std::max(max_ref, 1e-12);
+            const bool ok2 = rel2 < 1e-4;
+            failures += !ok2;
+            std::printf("%-8s %-32s %6u %6u %12.2e %s\n", (type + "_id").c_str(), name.c_str(), rows,
+                        K, rel2, ok2 ? "ok" : "FAIL");
+            w2.destroy(ctx);
+            ids.destroy(ctx);
+            y2.destroy(ctx);
+        }
         w.destroy(ctx);
         x.destroy(ctx);
         y.destroy(ctx);
