@@ -92,3 +92,6 @@ target_link_libraries(bench_matvec PRIVATE qwen4core)
 
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE qwen4core)
+
+add_executable(test_qsa_select tests/test_qsa_select.cpp)
+target_link_libraries(test_qsa_select PRIVATE qwen4core)

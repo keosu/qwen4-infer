@@ -29,6 +29,8 @@ struct Model::Layer {
     // Qwen Sparse Attention
     QMatrix wq, wk, wv, wo;
     uint32_t q_norm = 0, k_norm = 0;
+    QMatrix idx_k, idx_q;                 // lightning indexer projections
+    uint32_t idx_k_norm = 0, idx_q_norm = 0;
     // MoE
     QMatrix router, sh_gate, gate_exps, up_exps, down_exps, gate_sh, up_sh, down_sh;
     // PLE n-gram injection (one layer only)
@@ -48,16 +50,19 @@ struct PushConv { uint32_t dim, w_off; };
 struct PushRecur { uint32_t hk, hv, dk, dv, key_dim, z_off, dt_off, a_off, norm_off; float eps; };
 struct PushQsaPrep { uint32_t head_dim, n_head, n_kv, n_rot, qn_off, kn_off; float rope_base, eps; };
 struct PushQsaAttn { uint32_t head_dim, n_head, n_kv; };
+struct PushQsaIndex { uint32_t dim, heads, kpool, n_rot, kn_off, qn_off; float rope_base, eps; };
+struct PushQsaScore { uint32_t dim, heads, kpool, max_blocks; };
+struct PushQsaSelect { uint32_t kpool, max_blocks; };
 struct PushRoute { uint32_t n_expert, n_used; };
 struct PushN { uint32_t n; };
 struct PushCombine { uint32_t n, n_used; };
 struct PushPle { uint32_t n, hc, nk_off, nq_off, nc_off, cw_off, K, D, ring; float eps; };
 
 struct Model::Kernels {
-    Pipeline rmsnorm, hc_lowrank, hc_pre, hc_post, gdn_conv, gdn_recur, qsa_prep, qsa_attn,
-        moe_route, swiglu, moe_combine, ple_mix;
+    Pipeline rmsnorm, hc_lowrank, hc_pre, hc_post, gdn_conv, gdn_recur, qsa_prep, qsa_index, qsa_score,
+        qsa_select, qsa_attn, moe_route, swiglu, moe_combine, ple_mix;
 
-    Kernels(const vkc::Context& c, uint32_t max_ctx) {
+    Kernels(const vkc::Context& c, uint32_t max_sel) {
         auto mk = [&](const char* shader, uint32_t nbuf, uint32_t push, std::vector<uint32_t> spec = {}) {
             return Pipeline::create(c, {shader, nbuf, push, std::move(spec), 64});
         };
@@ -68,7 +73,10 @@ struct Model::Kernels {
         gdn_conv = mk("gdn_conv.spv", 4, sizeof(PushConv));
         gdn_recur = mk("gdn_recur.spv", 6, sizeof(PushRecur));
         qsa_prep = mk("qsa_prep.spv", 8, sizeof(PushQsaPrep));
-        qsa_attn = mk("qsa_attn.spv", 6, sizeof(PushQsaAttn), {max_ctx});
+        qsa_index = mk("qsa_index.spv", 7, sizeof(PushQsaIndex));
+        qsa_score = mk("qsa_score.spv", 4, sizeof(PushQsaScore));
+        qsa_select = mk("qsa_select.spv", 4, sizeof(PushQsaSelect));
+        qsa_attn = mk("qsa_attn.spv", 7, sizeof(PushQsaAttn), {max_sel});
         moe_route = mk("moe_route.spv", 3, sizeof(PushRoute));
         swiglu = mk("swiglu.spv", 3, sizeof(PushN));
         moe_combine = mk("moe_combine.spv", 5, sizeof(PushCombine));
@@ -76,7 +84,8 @@ struct Model::Kernels {
     }
     void destroy(const vkc::Context& c) {
         for (Pipeline* p : {&rmsnorm, &hc_lowrank, &hc_pre, &hc_post, &gdn_conv, &gdn_recur, &qsa_prep,
-                            &qsa_attn, &moe_route, &swiglu, &moe_combine, &ple_mix})
+                            &qsa_index, &qsa_score, &qsa_select, &qsa_attn, &moe_route, &swiglu, &moe_combine,
+                            &ple_mix})
             p->destroy(c);
     }
 };
@@ -91,6 +100,7 @@ struct Model::Buffers {
     Buffer qkvz, ba, conv, gdn_o;
     // QSA scratch
     Buffer qg, kin, vin, qout, attn;
+    Buffer idx_kr, idx_qr, qidx, scores, sel_list, sel_count;  // indexer + block selection
     // MoE scratch
     Buffer router, sg, ids, wts, ge, ue, he, de, shg, shu, shh, sho;
     // PLE
@@ -98,14 +108,14 @@ struct Model::Buffers {
     // output, per-step inputs, debug
     Buffer logits, logits_host, params, debug;
     // recurrent / attention state per layer
-    std::vector<Buffer> conv_state, ssm_state, kcache, vcache;
+    std::vector<Buffer> conv_state, ssm_state, kcache, vcache, idx_raw, idx_pooled;
 
     std::vector<Buffer*> all() {
         std::vector<Buffer*> v{&res, &xn, &lo, &gate, &x, &y, &qkvz, &ba, &conv, &gdn_o, &qg, &kin, &vin,
-                               &qout, &attn, &router, &sg, &ids, &wts, &ge, &ue, &he, &de, &shg, &shu,
+                               &qout, &attn, &idx_kr, &idx_qr, &qidx, &scores, &sel_list, &sel_count, &router, &sg, &ids, &wts, &ge, &ue, &he, &de, &shg, &shu,
                                &shh, &sho, &ple_emb, &ple_key, &ple_val, &ple_hist, &logits, &logits_host, &params,
                                &debug};
-        for (auto* list : {&conv_state, &ssm_state, &kcache, &vcache})
+        for (auto* list : {&conv_state, &ssm_state, &kcache, &vcache, &idx_raw, &idx_pooled})
             for (auto& b : *list) v.push_back(&b);
         return v;
     }
@@ -129,11 +139,10 @@ Model::Model(const std::string& model_path, const std::string& ngram_path, uint3
     : max_ctx_(max_ctx), debug_(debug), profile_(profile) {
     file_ = std::make_unique<gguf::File>(std::vector<std::string>{model_path, ngram_path});
     cfg_ = Config::from_gguf(*file_);
-    if (max_ctx_ > (uint32_t)cfg_.idx_top_k)
-        throw std::runtime_error("max_ctx > indexer top-k: sparse selection is not implemented yet");
+    if (max_ctx_ % cfg_.kpool) throw std::runtime_error("max_ctx must be a multiple of the indexer block size");
     ctx_ = vkc::Context::create();
     mv_.init(ctx_);
-    k_ = std::make_unique<Kernels>(ctx_, max_ctx_);
+    k_ = std::make_unique<Kernels>(ctx_, max_selected());
     embd_row_.resize(cfg_.n_embd);
     ple_raw_.resize((size_t)cfg_.ple_heads() * cfg_.ple_dim);
     model_rows_ = std::make_unique<RowReader>(model_path);
@@ -193,6 +202,10 @@ void Model::load_weights() {
             L.wo = w.matrix(p + "attn_output.weight");
             L.q_norm = w.aux(p + "attn_q_norm.weight");
             L.k_norm = w.aux(p + "attn_k_norm.weight");
+            L.idx_k = w.matrix(p + "indexer.k_proj.weight");
+            L.idx_q = w.matrix(p + "indexer.q_proj.weight");
+            L.idx_k_norm = w.aux(p + "indexer.k_norm.weight");
+            L.idx_q_norm = w.aux(p + "indexer.q_norm.weight");
         }
         L.router = w.matrix(p + "ffn_gate_inp.weight");
         L.sh_gate = w.matrix(p + "ffn_gate_inp_shexp.weight");
@@ -249,6 +262,12 @@ void Model::create_buffers() {
     b.vin = f32_buffer(ctx_, (uint64_t)c.n_head_kv * c.head_dim);
     b.qout = f32_buffer(ctx_, (uint64_t)c.n_head * c.head_dim);
     b.attn = f32_buffer(ctx_, (uint64_t)c.n_head * c.head_dim);
+    b.idx_kr = f32_buffer(ctx_, c.idx_dim);
+    b.idx_qr = f32_buffer(ctx_, (uint64_t)c.idx_heads * c.idx_dim);
+    b.qidx = f32_buffer(ctx_, (uint64_t)c.idx_heads * c.idx_dim);
+    b.scores = f32_buffer(ctx_, max_ctx_ / c.kpool);
+    b.sel_list = f32_buffer(ctx_, max_selected());
+    b.sel_count = f32_buffer(ctx_, 1);
     b.router = f32_buffer(ctx_, c.n_expert);
     b.sg = f32_buffer(ctx_, 1);
     b.ids = f32_buffer(ctx_, c.n_expert_used);
@@ -276,8 +295,13 @@ void Model::create_buffers() {
             b.conv_state.push_back(f32_buffer(ctx_, (uint64_t)(c.conv_k - 1) * c.gdn_conv_dim()));
             b.ssm_state.push_back(f32_buffer(ctx_, (uint64_t)c.gdn_hv * c.gdn_dk * c.gdn_dv));
         } else {
-            b.kcache.push_back(f32_buffer(ctx_, (uint64_t)max_ctx_ * c.n_head_kv * c.head_dim));
-            b.vcache.push_back(f32_buffer(ctx_, (uint64_t)max_ctx_ * c.n_head_kv * c.head_dim));
+            // per-position caches live in the host heap: attention reads only the
+            // selected <= 2052 positions per step, and the device heap holds the weights
+            const uint64_t kv_bytes = (uint64_t)max_ctx_ * c.n_head_kv * c.head_dim * 2;  // f16
+            b.kcache.push_back(Buffer::create(ctx_, kv_bytes, MemKind::Host));
+            b.vcache.push_back(Buffer::create(ctx_, kv_bytes, MemKind::Host));
+            b.idx_raw.push_back(Buffer::create(ctx_, (uint64_t)max_ctx_ * c.idx_dim * 4, MemKind::Host));
+            b.idx_pooled.push_back(Buffer::create(ctx_, (uint64_t)max_ctx_ / c.kpool * c.idx_dim * 4, MemKind::Host));
         }
     }
     // debug: room for every checkpoint of one step
@@ -287,7 +311,9 @@ void Model::create_buffers() {
 
 void Model::reset() {
     tokens_.clear();
-    for (auto* list : {&b_->conv_state, &b_->ssm_state, &b_->kcache, &b_->vcache})
+    // only the recurrent state needs clearing: KV / indexer caches are written
+    // position by position before they are read
+    for (auto* list : {&b_->conv_state, &b_->ssm_state})
         for (auto& buf : *list) std::memset(buf.mapped, 0, buf.size);
     std::memset(b_->ple_hist.mapped, 0, b_->ple_hist.size);
 }
@@ -391,14 +417,29 @@ void Model::record() {
             mv(L.wq, b.x, b.qg);
             mv(L.wk, b.x, b.kin);
             mv(L.wv, b.x, b.vin);
+            mv(L.idx_k, b.x, b.idx_kr);
+            mv(L.idx_q, b.x, b.idx_qr);
             bar("qsa.proj");
             run(K.qsa_prep,
                 {b.qg, b.kin, b.vin, weights_->aux_buffer(), b.qout, b.kcache[qsa_i], b.vcache[qsa_i], b.params},
                 PushQsaPrep{(uint32_t)c.head_dim, (uint32_t)c.n_head, (uint32_t)c.n_head_kv, (uint32_t)c.n_rot,
                             L.q_norm, L.k_norm, c.rope_base, eps},
                 c.n_head + 2 * c.n_head_kv);
+            run(K.qsa_index,
+                {b.idx_kr, b.idx_qr, weights_->aux_buffer(), b.idx_raw[qsa_i], b.idx_pooled[qsa_i], b.qidx, b.params},
+                PushQsaIndex{(uint32_t)c.idx_dim, (uint32_t)c.idx_heads, (uint32_t)c.kpool, (uint32_t)c.n_rot,
+                             L.idx_k_norm, L.idx_q_norm, c.rope_base, eps},
+                1);
             bar("qsa.prep");
-            run(K.qsa_attn, {b.qout, b.kcache[qsa_i], b.vcache[qsa_i], b.qg, b.attn, b.params},
+            const uint32_t max_blocks = (uint32_t)(c.idx_top_k / c.kpool);
+            run(K.qsa_score, {b.qidx, b.idx_pooled[qsa_i], b.scores, b.params},
+                PushQsaScore{(uint32_t)c.idx_dim, (uint32_t)c.idx_heads, (uint32_t)c.kpool, max_blocks},
+                (max_ctx_ / c.kpool + 255) / 256);
+            bar("qsa.score");
+            run(K.qsa_select, {b.scores, b.sel_list, b.sel_count, b.params},
+                PushQsaSelect{(uint32_t)c.kpool, max_blocks}, 1);
+            bar("qsa.select");
+            run(K.qsa_attn, {b.qout, b.kcache[qsa_i], b.vcache[qsa_i], b.qg, b.attn, b.sel_list, b.sel_count},
                 PushQsaAttn{(uint32_t)c.head_dim, (uint32_t)c.n_head, (uint32_t)c.n_head_kv}, c.n_head);
             bar("qsa.attn");
             mv(L.wo, b.attn, b.y);

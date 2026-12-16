@@ -5,6 +5,8 @@
 // with the Python reference (reference/compare_engine.py).
 //
 // Usage: run_tokens MODEL.gguf NGRAM.gguf --tokens 760,6511,314 [--gen 8] [--dump out.bin] [--profile]
+//        [--ctx N] [--text-file prompt.txt]
+#include "host/tokenizer.h"
 #include "model/qwen4.h"
 
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <numeric>
 #include <sstream>
 
@@ -24,6 +27,8 @@ int main(int argc, char** argv) {
     int gen = 8;
     std::string dump;
     bool profile = false;
+    uint32_t ctx = 32768;
+    std::string text_file;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--tokens" && i + 1 < argc) {
@@ -31,6 +36,10 @@ int main(int argc, char** argv) {
             for (std::string t; std::getline(ss, t, ',');) tokens.push_back(std::stoi(t));
         } else if (a == "--gen" && i + 1 < argc) {
             gen = std::stoi(argv[++i]);
+        } else if (a == "--ctx" && i + 1 < argc) {
+            ctx = (uint32_t)std::stoul(argv[++i]);
+        } else if (a == "--text-file" && i + 1 < argc) {
+            text_file = argv[++i];
         } else if (a == "--profile") {
             profile = true;
         } else if (a == "--dump" && i + 1 < argc) {
@@ -38,7 +47,15 @@ int main(int argc, char** argv) {
         }
     }
 
-    qwen4::Model model(argv[1], argv[2], 2048, !dump.empty(), profile);
+    if (!text_file.empty()) {  // tokenize a UTF-8 text file with the engine's tokenizer
+        gguf::File vocab({argv[1]});
+        qwen4::Tokenizer tok(vocab);
+        std::ifstream in(text_file, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        tokens = tok.encode(text);
+        std::printf("%s: %zu tokens\n", text_file.c_str(), tokens.size());
+    }
+    qwen4::Model model(argv[1], argv[2], ctx, !dump.empty(), profile);
     const int n_vocab = model.config().n_vocab;
     std::ofstream dbin, didx;
     if (!dump.empty()) {

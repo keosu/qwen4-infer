@@ -58,7 +58,7 @@ processes its new tokens.
 
 ## Limits (for now)
 
-- Context up to 2048 tokens (QSA's sparse block selection beyond the indexer's
-  top-k is not implemented yet; within 2048 tokens attention is exact).
+- Context: 32768 tokens by default (--ctx); beyond 2048 tokens QSA attends to
+  the 512 top-scoring 4-token blocks chosen by the lightning indexer.
 - Prompts are processed one token at a time (~30 tok/s); batched prefill is future work.
 - Text only; no tool calls.

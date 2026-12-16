@@ -1,0 +1,47 @@
+#version 450
+// QSA lightning indexer bookkeeping for one token at position pos = params[0]:
+//   raw[pos] = k_raw                       (indexer.k_proj @ x, cached as is)
+//   if pos completes block b (kpool tokens):
+//       pooled[b] = RoPE( rmsnorm(mean(raw[block])) * k_norm , position of the block's first token )
+//   qidx[h] = RoPE( rmsnorm(q_raw[h]) * q_norm , pos )   for the idx_heads query heads
+#include "ops_common.glsl"
+layout(local_size_x = 128) in;   // = idx_dim
+layout(std430, binding = 0) readonly buffer KR { float kraw[]; };     // [idx_dim]
+layout(std430, binding = 1) readonly buffer QR { float qraw[]; };     // [idx_heads][idx_dim]
+layout(std430, binding = 2) readonly buffer Aux { float aux[]; };     // k_norm, q_norm
+layout(std430, binding = 3) buffer Raw { float raw[]; };              // [ctx][idx_dim]
+layout(std430, binding = 4) buffer Pooled { float pooled[]; };        // [ctx/kpool][idx_dim]
+layout(std430, binding = 5) writeonly buffer QI { float qidx[]; };    // [idx_heads][idx_dim]
+layout(std430, binding = 6) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push {
+    uint dim, heads, kpool, n_rot, kn_off, qn_off;
+    float rope_base, eps;
+} pc;
+
+shared float rope_buf[128];
+#include "rope.glsl"
+
+void main() {
+    const uint d = gl_LocalInvocationID.x, pos = params[0];
+    raw[pos * pc.dim + d] = kraw[d];
+
+    if ((pos + 1) % pc.kpool == 0) {  // uniform across the workgroup
+        const uint b0 = pos + 1 - pc.kpool;
+        float m = kraw[d];  // this thread wrote raw[pos][d] itself
+        for (uint j = b0; j < pos; ++j) m += raw[j * pc.dim + d];
+        m /= float(pc.kpool);
+        const float scale = inversesqrt(wg_sum(m * m) / float(pc.dim) + pc.eps);
+        rope_buf[d] = m * scale * aux[pc.kn_off + d];
+        barrier();
+        pooled[(b0 / pc.kpool) * pc.dim + d] = rope_at(d, float(b0), pc.n_rot, pc.rope_base);
+        barrier();
+    }
+    for (uint h = 0; h < pc.heads; ++h) {
+        const float v = qraw[h * pc.dim + d];
+        const float scale = inversesqrt(wg_sum(v * v) / float(pc.dim) + pc.eps);
+        rope_buf[d] = v * scale * aux[pc.qn_off + d];
+        barrier();
+        qidx[h * pc.dim + d] = rope_at(d, float(pos), pc.n_rot, pc.rope_base);
+        barrier();
+    }
+}

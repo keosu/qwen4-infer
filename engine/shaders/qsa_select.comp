@@ -1,0 +1,92 @@
+#version 450
+// QSA block selection for the current token (n_tok = params[1] tokens so far):
+// writes the list of attended token positions to `list` and its length to
+// count[0].
+//
+//   n_blocks = n_tok / kpool complete blocks are visible; the incomplete tail
+//   (n_tok % kpool most recent tokens) is always attended.
+//   n_blocks <= max_blocks : every token (dense attention)
+//   otherwise              : the max_blocks highest-scoring blocks (ties -> lower
+//                            block index, like a stable descending sort) + tail
+//
+// Selection without sorting: scores are >= 0, so their float bits order like
+// the values; a bitwise binary search finds the bits T of the max_blocks-th
+// largest score, then one ordered pass keeps every score > T plus the first
+// (max_blocks - #(> T)) blocks with score == T.
+#include "ops_common.glsl"
+layout(local_size_x = 1024) in;
+layout(std430, binding = 0) readonly buffer S { float score[]; };
+layout(std430, binding = 1) writeonly buffer L { uint list[]; };
+layout(std430, binding = 2) writeonly buffer C { uint count[]; };
+layout(std430, binding = 3) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push { uint kpool, max_blocks; } pc;
+
+shared uint sg_tot[16];  // per-subgroup totals for the workgroup scan
+
+uint key(uint b) { return floatBitsToUint(score[b]) & 0x7FFFFFFFu; }  // treat -0.0 as 0
+
+// workgroup-wide count of `flag`
+uint wg_count(bool flag) { return uint(wg_sum(flag ? 1.0 : 0.0) + 0.5); }
+
+// exclusive prefix count of `flag` in thread order, and the workgroup total
+uint wg_exclusive(bool flag, out uint total) {
+    const uint v = flag ? 1u : 0u;
+    const uint within = subgroupExclusiveAdd(v);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1) sg_tot[gl_SubgroupID] = within + v;
+    barrier();
+    uint before = 0;
+    total = 0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) {
+        if (i < gl_SubgroupID) before += sg_tot[i];
+        total += sg_tot[i];
+    }
+    barrier();
+    return before + within;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint n_tok = params[1];
+    const uint n_blocks = n_tok / pc.kpool;
+    const uint tail_start = n_blocks * pc.kpool;
+
+    if (n_blocks <= pc.max_blocks) {  // dense: every token
+        for (uint i = t; i < n_tok; i += 1024) list[i] = i;
+        if (t == 0) count[0] = n_tok;
+        return;
+    }
+
+    // 1. bits of the max_blocks-th largest score
+    uint thr = 0;
+    for (int bit = 30; bit >= 0; --bit) {
+        const uint cand = thr | (1u << bit);
+        uint local = 0;
+        for (uint b = t; b < n_blocks; b += 1024) local += key(b) >= cand ? 1u : 0u;
+        if (uint(wg_sum(float(local)) + 0.5) >= pc.max_blocks) thr = cand;
+    }
+    uint local_gt = 0;
+    for (uint b = t; b < n_blocks; b += 1024) local_gt += key(b) > thr ? 1u : 0u;
+    const uint need_eq = pc.max_blocks - uint(wg_sum(float(local_gt)) + 0.5);
+
+    // 2. ordered compaction: selected blocks in ascending index order
+    uint out_base = 0, eq_seen = 0;
+    for (uint c = 0; c < n_blocks; c += 1024) {
+        const uint b = c + t;
+        const uint k = b < n_blocks ? key(b) : 0u;
+        const bool is_eq = b < n_blocks && k == thr;
+        uint eq_total;
+        const uint eq_rank = eq_seen + wg_exclusive(is_eq, eq_total);
+        const bool sel = b < n_blocks && (k > thr || (is_eq && eq_rank < need_eq));
+        uint sel_total;
+        const uint slot = out_base + wg_exclusive(sel, sel_total);
+        if (sel)
+            for (uint j = 0; j < pc.kpool; ++j) list[slot * pc.kpool + j] = b * pc.kpool + j;
+        out_base += sel_total;
+        eq_seen += eq_total;
+    }
+
+    // 3. the incomplete tail block
+    const uint tail = n_tok - tail_start;
+    if (t < tail) list[pc.max_blocks * pc.kpool + t] = tail_start + t;
+    if (t == 0) count[0] = pc.max_blocks * pc.kpool + tail;
+}

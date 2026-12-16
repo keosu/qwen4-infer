@@ -30,10 +30,11 @@ struct Checkpoint {
 
 class Model {
 public:
-    // `max_ctx`: KV-cache length (dense attention: <= indexer top-k for now).
+    // `max_ctx`: context length (KV / indexer caches). Beyond the indexer's
+    // top-k tokens, attention runs over the selected blocks (sparse).
     // `debug`: also record copies of intermediate values (see checkpoints()).
     // `profile`: timestamp every stage; print_profile() after a step.
-    Model(const std::string& model_path, const std::string& ngram_path, uint32_t max_ctx = 2048,
+    Model(const std::string& model_path, const std::string& ngram_path, uint32_t max_ctx = 32768,
           bool debug = false, bool profile = false);
     ~Model();
 
@@ -44,6 +45,8 @@ public:
     void reset();
     uint32_t n_past() const { return (uint32_t)tokens_.size(); }
     uint32_t max_ctx() const { return max_ctx_; }
+    // most positions one query attends to: indexer top-k + an incomplete block
+    uint32_t max_selected() const { return (uint32_t)(cfg_.idx_top_k + cfg_.kpool); }
 
     // Debug mode: intermediate values of the last step.
     const std::vector<Checkpoint>& checkpoints() const { return checkpoints_; }

@@ -1,0 +1,29 @@
+#version 450
+// Indexer scores of the visible complete blocks (only needed once there are
+// more of them than can be selected): score[b] = sum_h relu(qidx_h . pooled[b]) / sqrt(dim)
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QI { vec4 qidx4[]; };       // [heads][dim]
+layout(std430, binding = 1) readonly buffer Pooled { vec4 pooled4[]; }; // [blocks][dim]
+layout(std430, binding = 2) writeonly buffer S { float score[]; };
+layout(std430, binding = 3) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push { uint dim, heads, kpool, max_blocks; } pc;
+
+shared vec4 q_sh[4 * 32];  // heads * dim / 4 (4 x 128)
+
+void main() {
+    const uint n_blocks = (params[0] + 1) / pc.kpool;
+    if (n_blocks <= pc.max_blocks) return;  // everything is selected: no scoring needed
+    const uint dim4 = pc.dim / 4;
+    for (uint i = gl_LocalInvocationID.x; i < pc.heads * dim4; i += 256) q_sh[i] = qidx4[i];
+    barrier();
+    const uint b = gl_GlobalInvocationID.x;
+    if (b >= n_blocks) return;
+    float s = 0.0;
+    for (uint h = 0; h < pc.heads; ++h) {
+        float dp = 0.0;
+        for (uint i = 0; i < dim4; ++i) dp += dot(q_sh[h * dim4 + i], pooled4[b * dim4 + i]);
+        s += max(dp, 0.0);
+    }
+    score[b] = s * inversesqrt(float(pc.dim));
+}

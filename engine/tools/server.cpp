@@ -8,7 +8,7 @@
 // One request at a time (single user); the conversation state is reused across
 // requests when the new conversation extends the previous one (host/conversation.h).
 //
-// Usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 2048]
+// Usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 32768]
 #include "host/conversation.h"
 #include "host/json.h"
 #include "host/web_ui.h"
@@ -189,12 +189,12 @@ struct Server {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::printf("usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 2048]\n");
+        std::printf("usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 32768]\n");
         return 2;
     }
     int port = 8090;
     std::string host = "127.0.0.1";
-    uint32_t ctx = 2048;
+    uint32_t ctx = 32768;
     for (int i = 3; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--port") port = std::stoi(argv[i + 1]);
