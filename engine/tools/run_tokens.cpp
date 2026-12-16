@@ -47,11 +47,13 @@ int main(int argc, char** argv) {
     }
 
     std::vector<int32_t> feed = tokens;
-    double total_ms = 0;
+    double total_ms = 0, total_host = 0, total_wall = 0;
     int steps = 0;
     for (size_t i = 0; i < feed.size() && i < tokens.size() + gen; ++i) {
         const float* logits = model.step(feed[i]);
         total_ms += model.last_step_gpu_ms();
+        total_host += model.last_step_host_ms();
+        total_wall += model.last_step_wall_ms();
         ++steps;
         if (!dump.empty()) {
             for (const auto& cp : model.checkpoints()) {
@@ -80,6 +82,8 @@ int main(int argc, char** argv) {
     std::printf("generated:");
     for (size_t i = tokens.size(); i < feed.size(); ++i) std::printf(" %d", feed[i]);
     std::printf("\nmean GPU time per step: %.1f ms\n", total_ms / std::max(steps, 1));
+    std::printf("mean step() wall time: %.1f ms (CPU input prep %.2f ms)\n", total_wall / std::max(steps, 1),
+                total_host / std::max(steps, 1));
     model.print_profile();  // per-stage breakdown of the last step (with --profile)
     return 0;
 }

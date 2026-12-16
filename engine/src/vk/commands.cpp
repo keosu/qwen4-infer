@@ -82,12 +82,24 @@ void Recorder::timestamp(const std::string& label) {
     timestamp_labels.push_back(label);
 }
 
-void Recorder::submit_and_wait(const Context& ctx) {
+void Recorder::submit_and_wait(const Context& ctx, double expected_ms) {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, fence));
-    VK_CHECK(vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, UINT64_MAX));
+    if (expected_ms > 3.0) {
+        // Sleep in the driver until shortly before the expected finish, then poll:
+        // a plain blocking wait wakes the thread up to ~1.5 ms late on Windows.
+        const uint64_t sleep_ns = (uint64_t)((expected_ms - 2.0) * 1e6);
+        const VkResult r = vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, sleep_ns);
+        if (r == VK_TIMEOUT) {
+            while (vkGetFenceStatus(ctx.device, fence) == VK_NOT_READY) {}
+        } else {
+            VK_CHECK(r);
+        }
+    } else {
+        VK_CHECK(vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, UINT64_MAX));
+    }
     VK_CHECK(vkResetFences(ctx.device, 1, &fence));
 }
 

@@ -11,6 +11,7 @@
 // Mirrors reference/model.py `Qwen4.step`.
 #pragma once
 
+#include "host/row_reader.h"
 #include "model/config.h"
 #include "model/quant.h"
 #include "model/weights.h"
@@ -42,12 +43,15 @@ public:
     const float* step(int32_t token);
     void reset();
     uint32_t n_past() const { return (uint32_t)tokens_.size(); }
+    uint32_t max_ctx() const { return max_ctx_; }
 
     // Debug mode: intermediate values of the last step.
     const std::vector<Checkpoint>& checkpoints() const { return checkpoints_; }
     const float* debug_data(const Checkpoint& c) const;
 
     double last_step_gpu_ms() const { return last_gpu_ms_; }
+    double last_step_host_ms() const { return last_host_ms_; }   // CPU input preparation
+    double last_step_wall_ms() const { return last_wall_ms_; }   // whole step() call
     void print_profile() const;
 
 private:
@@ -82,7 +86,9 @@ private:
 
     std::vector<int32_t> tokens_;
     std::vector<uint16_t> embd_row_;  // scratch for the BF16 token embedding row
-    double last_gpu_ms_ = 0;
+    std::vector<uint16_t> ple_raw_;   // scratch for the BF16 PLE n-gram rows
+    std::unique_ptr<RowReader> model_rows_, ngram_rows_;  // parallel row reads
+    double last_gpu_ms_ = 0, last_host_ms_ = 0, last_wall_ms_ = 0;
 };
 
 }  // namespace qwen4

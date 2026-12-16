@@ -35,7 +35,8 @@ struct Recorder {
     // since the previous timestamp.
     void timestamp(const std::string& label);
 
-    void submit_and_wait(const Context& ctx);
+    // expected_ms > 3: sleep until ~2 ms before the expected finish, then poll the fence.
+    void submit_and_wait(const Context& ctx, double expected_ms = 0);
     // Seconds between consecutive timestamps of the last submission.
     std::vector<double> read_intervals(const Context& ctx);
 };

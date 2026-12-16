@@ -96,14 +96,14 @@ struct Model::Buffers {
     // PLE
     Buffer ple_emb, ple_key, ple_val, ple_hist;
     // output, per-step inputs, debug
-    Buffer logits, params, debug;
+    Buffer logits, logits_host, params, debug;
     // recurrent / attention state per layer
     std::vector<Buffer> conv_state, ssm_state, kcache, vcache;
 
     std::vector<Buffer*> all() {
         std::vector<Buffer*> v{&res, &xn, &lo, &gate, &x, &y, &qkvz, &ba, &conv, &gdn_o, &qg, &kin, &vin,
                                &qout, &attn, &router, &sg, &ids, &wts, &ge, &ue, &he, &de, &shg, &shu,
-                               &shh, &sho, &ple_emb, &ple_key, &ple_val, &ple_hist, &logits, &params,
+                               &shh, &sho, &ple_emb, &ple_key, &ple_val, &ple_hist, &logits, &logits_host, &params,
                                &debug};
         for (auto* list : {&conv_state, &ssm_state, &kcache, &vcache})
             for (auto& b : *list) v.push_back(&b);
@@ -135,6 +135,9 @@ Model::Model(const std::string& model_path, const std::string& ngram_path, uint3
     mv_.init(ctx_);
     k_ = std::make_unique<Kernels>(ctx_, max_ctx_);
     embd_row_.resize(cfg_.n_embd);
+    ple_raw_.resize((size_t)cfg_.ple_heads() * cfg_.ple_dim);
+    model_rows_ = std::make_unique<RowReader>(model_path);
+    ngram_rows_ = std::make_unique<RowReader>(ngram_path);
 
     auto t0 = std::chrono::steady_clock::now();
     load_weights();
@@ -262,7 +265,11 @@ void Model::create_buffers() {
     b.ple_key = f32_buffer(ctx_, hcn);
     b.ple_val = f32_buffer(ctx_, n);
     b.ple_hist = f32_buffer(ctx_, kPleRing * hcn);
-    b.logits = f32_buffer(ctx_, c.n_vocab);  // device-local: GPU writes to host-cached memory are slow
+    // The LM head writes device-local memory (fast for the GPU); a copy into a
+    // CPU-cached buffer at the end of the step makes reading it fast for the CPU
+    // (device-local memory is uncached / write-combined from the CPU side).
+    b.logits = f32_buffer(ctx_, c.n_vocab);
+    b.logits_host = f32_buffer(ctx_, c.n_vocab, MemKind::HostCached);
     b.params = f32_buffer(ctx_, 4);
     for (const Layer& L : layers_) {
         if (L.recurrent) {
@@ -443,6 +450,8 @@ void Model::record() {
     bar("out.pre");
     checkpoint("result_norm", b.x, n);
     mv(output_, b.x, b.logits);
+    rec_.barrier();
+    rec_.copy(BufferRange(b.logits), b.logits_host, 0);
     if (profile_) {
         rec_.timestamp("out.lm_head");
         prof_bytes_.push_back(pending);
@@ -476,6 +485,7 @@ void Model::ple_rows(int64_t* rows) const {
 }
 
 const float* Model::step(int32_t token) {
+    const auto t_start = std::chrono::steady_clock::now();
     const Config& c = cfg_;
     Buffers& b = *b_;
     if (tokens_.size() >= max_ctx_) throw std::runtime_error("context full");
@@ -484,35 +494,39 @@ const float* Model::step(int32_t token) {
     b.params.data<uint32_t>()[0] = pos;
     b.params.data<uint32_t>()[1] = pos + 1;
 
-    // token embedding -> all hyper-connection streams
+    // token embedding row + the PLE n-gram rows (all 16 read in parallel)
     const gguf::Tensor& emb = file_->tensor("token_embd.weight");
-    file_->read(emb, embd_row_.data(), (uint64_t)token * c.n_embd * 2, (uint64_t)c.n_embd * 2);
-    float* res = b.res.data<float>();
-    for (int i = 0; i < c.n_embd; ++i) {
-        uint32_t u = (uint32_t)embd_row_[i] << 16;
-        std::memcpy(&res[i], &u, 4);
-    }
-    for (int s = 1; s < c.hc; ++s) std::memcpy(res + (size_t)s * c.n_embd, res, (size_t)c.n_embd * 4);
-
-    // PLE n-gram rows
+    const gguf::Tensor& table = file_->tensor("per_layer_token_embd.weight");
+    model_rows_->read({{emb.offset + (uint64_t)token * c.n_embd * 2, (uint32_t)c.n_embd * 2, embd_row_.data()}});
     int64_t rows[32];
     ple_rows(rows);
-    const gguf::Tensor& table = file_->tensor("per_layer_token_embd.weight");
-    std::vector<uint16_t> row(c.ple_dim);
-    float* pe = b.ple_emb.data<float>();
-    for (int h = 0; h < c.ple_heads(); ++h) {
-        file_->read(table, row.data(), (uint64_t)rows[h] * c.ple_dim * 2, (uint64_t)c.ple_dim * 2);
-        for (int d = 0; d < c.ple_dim; ++d) {
-            uint32_t u = (uint32_t)row[d] << 16;
-            std::memcpy(&pe[h * c.ple_dim + d], &u, 4);
-        }
-    }
+    std::vector<RowReader::Request> reqs;
+    for (int h = 0; h < c.ple_heads(); ++h)
+        reqs.push_back({table.offset + (uint64_t)rows[h] * c.ple_dim * 2, (uint32_t)c.ple_dim * 2,
+                        ple_raw_.data() + (size_t)h * c.ple_dim});
+    ngram_rows_->read(reqs);
 
-    rec_.submit_and_wait(ctx_);
+    // BF16 -> F32 into the host-visible input buffers
+    auto bf16 = [](uint16_t v) {
+        const uint32_t u = (uint32_t)v << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    float* res = b.res.data<float>();
+    for (int i = 0; i < c.n_embd; ++i) res[i] = bf16(embd_row_[i]);
+    for (int s = 1; s < c.hc; ++s) std::memcpy(res + (size_t)s * c.n_embd, res, (size_t)c.n_embd * 4);
+    float* pe = b.ple_emb.data<float>();
+    for (size_t i = 0; i < ple_raw_.size(); ++i) pe[i] = bf16(ple_raw_[i]);
+
+    const auto t_inputs = std::chrono::steady_clock::now();
+    rec_.submit_and_wait(ctx_, last_gpu_ms_);
+    last_host_ms_ = std::chrono::duration<double, std::milli>(t_inputs - t_start).count();
+    last_wall_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
     last_intervals_ = rec_.read_intervals(ctx_);
     last_gpu_ms_ = 0;
     for (double t : last_intervals_) last_gpu_ms_ += t * 1e3;
-    return b.logits.data<float>();
+    return b.logits_host.data<float>();
 }
 
 void Model::print_profile() const {
