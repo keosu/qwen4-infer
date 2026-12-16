@@ -51,6 +51,7 @@ add_library(qwen4core STATIC
   src/model/repack.cpp
   src/model/weights.cpp
   src/model/qwen4.cpp
+  src/host/tokenizer.cpp
 )
 target_include_directories(qwen4core PUBLIC src shaders)
 target_link_libraries(qwen4core PUBLIC Vulkan::Vulkan)
@@ -77,3 +78,6 @@ target_link_libraries(test_matvec PRIVATE qwen4core)
 
 add_executable(bench_matvec tools/bench_matvec.cpp)
 target_link_libraries(bench_matvec PRIVATE qwen4core)
+
+add_executable(test_tokenizer tests/test_tokenizer.cpp)
+target_link_libraries(test_tokenizer PRIVATE qwen4core)
