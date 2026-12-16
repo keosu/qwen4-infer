@@ -55,6 +55,8 @@ add_library(qwen4core STATIC
   src/host/row_reader.cpp
   src/host/sampler.cpp
   src/host/chat.cpp
+  src/host/json.cpp
+  src/host/conversation.cpp
 )
 target_include_directories(qwen4core PUBLIC src shaders)
 target_link_libraries(qwen4core PUBLIC Vulkan::Vulkan)
@@ -72,6 +74,9 @@ target_link_libraries(run_tokens PRIVATE qwen4core)
 
 add_executable(chat tools/chat.cpp)
 target_link_libraries(chat PRIVATE qwen4core)
+
+add_executable(server tools/server.cpp)
+target_link_libraries(server PRIVATE qwen4core ws2_32)
 
 add_executable(inspect_model tools/inspect_model.cpp)
 target_link_libraries(inspect_model PRIVATE qwen4core)
