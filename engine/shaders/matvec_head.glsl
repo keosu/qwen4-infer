@@ -27,10 +27,11 @@ layout(std430, binding = 0) readonly buffer Weights { uint wq[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Grids { uint grid[]; };
-#ifdef MUL_MAT_ID
+#if defined(MUL_MAT_ID) && !defined(MATMUL)
 layout(std430, binding = 4) readonly buffer Ids { uint ids[]; };
 #endif
 
+#ifndef MATMUL  // the batched matmul has its own push constants (matmul_main.glsl)
 layout(push_constant) uniform Push {
     uint K;              // columns (input features)
     uint N;              // rows (output features)
@@ -43,6 +44,7 @@ layout(push_constant) uniform Push {
     uint y_stride;       // MUL_MAT_ID: floats between the y of consecutive slots
     uint up_offset;      // GATE_UP: bytes from the gate matrices to the up matrices
 } pc;
+#endif
 
 #ifdef SHMEM_WORDS
 shared uint sgrid[SHMEM_WORDS];

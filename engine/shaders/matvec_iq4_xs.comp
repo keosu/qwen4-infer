@@ -25,4 +25,20 @@ float dot32(uint blk, uint sub) {
     }
     return unpackHalf2x16(w0).x * float(int(ls) - 32) * s;
 }
+// The 32 weights of the sub-block (batched matmul, matmul_main.glsl).
+void dequant32(uint blk, uint sub, out vec4 w[8]) {
+    const uint w0 = w32(blk);
+    const uint ls = ((byte_of(blk + 4 + sub / 2) >> (4 * (sub & 1u))) & 0xFu) | (((w0 >> (16 + 2 * sub)) & 3u) << 4);
+    const float dl = unpackHalf2x16(w0).x * float(int(ls) - 32);
+    const uint qs = blk + 8 + sub * 16;
+    [[unroll]] for (uint v = 0; v < 4; ++v) {
+        const uint q = w32(qs + 4 * v);
+        const vec2 p0 = unpackHalf2x16(gridw(GRID_IQ4NL_PAIRS + (q & 0xFFu)));
+        const vec2 p1 = unpackHalf2x16(gridw(GRID_IQ4NL_PAIRS + ((q >> 8) & 0xFFu)));
+        const vec2 p2 = unpackHalf2x16(gridw(GRID_IQ4NL_PAIRS + ((q >> 16) & 0xFFu)));
+        const vec2 p3 = unpackHalf2x16(gridw(GRID_IQ4NL_PAIRS + (q >> 24)));
+        w[v] = dl * vec4(p0.x, p1.x, p2.x, p3.x);
+        w[4 + v] = dl * vec4(p0.y, p1.y, p2.y, p3.y);
+    }
+}
 #include "matvec_main.glsl"

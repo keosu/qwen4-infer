@@ -20,6 +20,14 @@ struct Push {
     uint32_t up_offset;
 };
 
+// Must match `PushMM` in shaders/matmul_main.glsl.
+struct PushMM {
+    uint32_t K, N, T, x_offset, x_stride, y_offset, y_stride;
+    uint32_t expert_stride, n_used, x_per_assignment, up_offset, n_expert;
+};
+constexpr uint32_t kMMRows = 2;  // rows per thread in the batched matmul
+constexpr uint32_t kMMTile = 8;  // tokens per tile
+
 // IEEE half bits of a small integer value (|v| < 2048, exactly representable).
 uint16_t half_of_int(int v) {
     if (v == 0) return 0;
@@ -80,7 +88,15 @@ std::string Matvec::shader_for(gguf::Type t, Variant v) {
         default:
             throw std::runtime_error(std::string("no matvec kernel for ") + gguf::type_info(t).name);
     }
-    return std::string(base) + (v == Variant::Ids ? "_id.spv" : v == Variant::GateUp ? "_gu.spv" : ".spv");
+    switch (v) {
+        case Variant::Plain: return std::string(base) + ".spv";
+        case Variant::Ids: return std::string(base) + "_id.spv";
+        case Variant::GateUp: return std::string(base) + "_gu.spv";
+        case Variant::MM: return std::string(base) + "_mm.spv";
+        case Variant::MMId: return std::string(base) + "_mm_id.spv";
+        case Variant::MMGateUp: return std::string(base) + "_mm_gu.spv";
+    }
+    return {};
 }
 
 void Matvec::init(const vkc::Context& ctx) {
@@ -110,7 +126,11 @@ const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, Var
     auto key = std::make_pair(t, v);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
-    vkc::PipelineDesc d{shader_for(t, v), v == Variant::Plain ? 4u : 5u, sizeof(Push), {rows_per_thread(v)},
+    const bool mm = v == Variant::MM || v == Variant::MMId || v == Variant::MMGateUp;
+    const uint32_t n_buf = v == Variant::Plain || v == Variant::MM ? 4u : mm ? 6u : 5u;
+    const std::vector<uint32_t> spec = mm ? std::vector<uint32_t>{kMMRows, kMMTile}
+                                          : std::vector<uint32_t>{rows_per_thread(v)};
+    vkc::PipelineDesc d{shader_for(t, v), n_buf, mm ? (uint32_t)sizeof(PushMM) : (uint32_t)sizeof(Push), spec,
                         kSubgroup};
     return pipelines_.emplace(key, vkc::Pipeline::create(ctx, d)).first->second;
 }
@@ -148,6 +168,37 @@ void Matvec::record_gate_up(const vkc::Context& ctx, vkc::Recorder& rec, vkc::De
     VkDescriptorSet set = pool.bind(ctx, p, {both, x, y, vkc::BufferRange(grids_), ids});
     Push pc{gate.K, gate.N, 0, 0, 0, gate.expert_stride, 0, 0, gate.N, (uint32_t)gate.data.size};
     rec.dispatch(p, set, &pc, (gate.N + rows - 1) / rows, n_slots);
+}
+
+void Matvec::record_matmul(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
+                           const QMatrix& w, uint32_t T, const vkc::BufferRange& x, uint32_t x_off,
+                           uint32_t x_stride, const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride) {
+    const uint32_t rows = rows_per_workgroup(w.K, kMMRows);
+    const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::MM);
+    VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_)});
+    PushMM pc{w.K, w.N, T, x_off, x_stride, y_off, y_stride, 0, 0, 0, 0, 0};
+    rec.dispatch(p, set, &pc, (w.N + rows - 1) / rows);
+}
+
+void Matvec::record_matmul_grouped(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
+                                   const QMatrix& w, const QMatrix* up, const vkc::BufferRange& groups,
+                                   uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x,
+                                   uint32_t x_stride, bool x_per_assignment, const vkc::BufferRange& y,
+                                   uint32_t y_stride) {
+    const uint32_t rows = rows_per_workgroup(w.K, kMMRows);
+    uint32_t up_offset = 0;
+    vkc::BufferRange wr = w.data;
+    if (up) {
+        if (up->type != w.type || up->data.buffer != w.data.buffer || up->data.offset != w.data.offset + w.data.size)
+            throw std::runtime_error("record_matmul_grouped: up must follow gate");
+        up_offset = (uint32_t)w.data.size;
+        wr = vkc::BufferRange(*w.data.buffer, w.data.offset, w.data.size + up->data.size);
+    }
+    const vkc::Pipeline& p = pipeline(ctx, w.type, up ? Variant::MMGateUp : Variant::MMId);
+    VkDescriptorSet set = pool.bind(ctx, p, {wr, x, y, vkc::BufferRange(grids_), groups, groups});
+    PushMM pc{w.K, w.N, 0, 0, x_stride, 0, y_stride, w.expert_stride, n_used, x_per_assignment ? 1u : 0u,
+              up_offset, n_expert};
+    rec.dispatch(p, set, &pc, (w.N + rows - 1) / rows, n_expert);
 }
 
 }  // namespace qwen4

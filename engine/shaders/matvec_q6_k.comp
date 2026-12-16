@@ -20,4 +20,18 @@ float dot32(uint blk, uint sub) {
     const uint sc = blk + 192 + h * 8 + 2 * s;
     return f16_lo(blk + 208) * (float(sbyte_of(sc)) * s0 + float(sbyte_of(sc + 1)) * s1);
 }
+// The 32 weights of the sub-block (batched matmul, matmul_main.glsl).
+void dequant32(uint blk, uint sub, out vec4 w[8]) {
+    const uint h = sub / 4, s = sub % 4;
+    const uint ql = blk + h * 64 + ((s & 1u) != 0u ? 32u : 0u);
+    const uint qh = blk + 128 + h * 32;
+    const uint nib = (s >= 2u) ? 4u : 0u;
+    const uint sc = blk + 192 + h * 8 + 2 * s;
+    const float d = f16_lo(blk + 208);
+    const float d0 = d * float(sbyte_of(sc)), d1 = d * float(sbyte_of(sc + 1));
+    [[unroll]] for (uint v = 0; v < 8; ++v) {
+        const uint q = ((w32(ql + 4 * v) >> nib) & 0x0F0F0F0Fu) | (((w32(qh + 4 * v) >> (2 * s)) & 0x03030303u) << 4);
+        w[v] = (v < 4 ? d0 : d1) * (u8x4(q) - 32.0);
+    }
+}
 #include "matvec_main.glsl"

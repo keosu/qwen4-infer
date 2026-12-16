@@ -11,4 +11,11 @@ float dot32(uint blk, uint sub) {
     }
     return s;
 }
+// The 32 weights of the sub-block (batched matmul, matmul_main.glsl).
+void dequant32(uint blk, uint sub, out vec4 w[8]) {
+    [[unroll]] for (uint v = 0; v < 8; ++v) {
+        const uint o = blk + 16 * v;
+        w[v] = uintBitsToFloat(uvec4(w32(o), w32(o + 4), w32(o + 8), w32(o + 12)));
+    }
+}
 #include "matvec_main.glsl"

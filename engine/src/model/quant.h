@@ -45,8 +45,23 @@ public:
                         const QMatrix& gate, const QMatrix& up, const vkc::BufferRange& ids,
                         uint32_t n_slots, const vkc::BufferRange& x, const vkc::BufferRange& y);
 
+    // ---- batched (prompt prefill) --------------------------------------------
+    // Y[y_off + t*y_stride ..] = W X[x_off + t*x_stride ..]  for t < T
+    void record_matmul(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
+                       const QMatrix& w, uint32_t T, const vkc::BufferRange& x, uint32_t x_off,
+                       uint32_t x_stride, const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride);
+    // MoE with tokens grouped by expert: `groups` = offs[n_expert+1] then the
+    // assignment list (a = token*n_used + slot) ordered by expert. X row of a is
+    // a (x_per_assignment) or a / n_used; Y row is a. With `up` (adjacent to
+    // `w`, same shape) the output is silu(w.x) * (up.x).
+    void record_matmul_grouped(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
+                               const QMatrix& w, const QMatrix* up, const vkc::BufferRange& groups,
+                               uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x,
+                               uint32_t x_stride, bool x_per_assignment, const vkc::BufferRange& y,
+                               uint32_t y_stride);
+
     const vkc::Buffer& grids() const { return grids_; }
-    enum class Variant { Plain, Ids, GateUp };
+    enum class Variant { Plain, Ids, GateUp, MM, MMId, MMGateUp };
     static std::string shader_for(gguf::Type t, Variant v);  // e.g. "matvec_iq3_s_id.spv"
 
 private:

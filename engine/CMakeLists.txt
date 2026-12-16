@@ -33,6 +33,9 @@ foreach(src ${SHADER_SOURCES})
   if (name MATCHES "^matvec_")
     compile_shader(${src} ${name}_id MUL_MAT_ID)   # MoE variant: expert ids read on the GPU
     compile_shader(${src} ${name}_gu MUL_MAT_ID GATE_UP)  # fused MoE gate+up+SwiGLU
+    compile_shader(${src} ${name}_mm MATMUL)                    # batched (prefill)
+    compile_shader(${src} ${name}_mm_id MATMUL MUL_MAT_ID)      # batched, tokens grouped by expert
+    compile_shader(${src} ${name}_mm_gu MATMUL MUL_MAT_ID GATE_UP)
   endif()
 endforeach()
 add_custom_target(shaders ALL DEPENDS ${SPV_FILES})
@@ -92,6 +95,9 @@ target_link_libraries(bench_matvec PRIVATE qwen4core)
 
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE qwen4core)
+
+add_executable(test_matmul tests/test_matmul.cpp)
+target_link_libraries(test_matmul PRIVATE qwen4core)
 
 add_executable(test_qsa_select tests/test_qsa_select.cpp)
 target_link_libraries(test_qsa_select PRIVATE qwen4core)

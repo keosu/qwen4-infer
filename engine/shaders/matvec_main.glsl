@@ -1,3 +1,6 @@
+#ifdef MATMUL
+#include "matmul_main.glsl"
+#else
 // Generic matvec driver.
 //
 // A workgroup has WG = 256 threads. With subs = K/32 sub-blocks per row (a
@@ -111,3 +114,5 @@ void main() {
         }
     }
 }
+
+#endif  // MATMUL

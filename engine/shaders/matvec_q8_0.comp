@@ -8,4 +8,9 @@ float dot32(uint blk, uint sub) {
     [[unroll]] for (uint v = 0; v < 8; ++v) s += dot(s8x4(w32(blk + 4 + 4 * v)), xs[v]);
     return f16_lo(blk) * s;
 }
+// The 32 weights of the sub-block (batched matmul, matmul_main.glsl).
+void dequant32(uint blk, uint sub, out vec4 w[8]) {
+    const float d = f16_lo(blk);
+    [[unroll]] for (uint v = 0; v < 8; ++v) w[v] = d * s8x4(w32(blk + 4 + 4 * v));
+}
 #include "matvec_main.glsl"
