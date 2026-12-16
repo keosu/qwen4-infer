@@ -10,6 +10,17 @@ readable Python/NumPy reference implementation for validation.
 | this engine, GPU time per token (31.5 ms) | ~32 |
 | this engine, end to end incl. CPU work | ~29-30 |
 
+| prompt processing (prefill) | tok/s |
+|---|---|
+| this engine, one token at a time (before batching) | ~28 |
+| this engine, batched (3.6K-token prompt, chunks of 512) | ~250 |
+
+Prefill runs the same layer code with batched kernels: a tiled GEMM per weight
+format (weights decoded once per token tile), MoE tokens grouped by expert, and
+attention / recurrence kernels that loop over the chunk's tokens. On this GPU it
+is bound by fp32 ALU throughput (~2 TFLOP/s in the matmuls); cooperative-matrix
+(WMMA) kernels are the next step.
+
 ## Layout
 
 ```
@@ -20,8 +31,8 @@ engine/
   src/model/   config, weight store (repacking, arenas), matvec kernels, Qwen4 decoder
   src/host/    tokenizer, sampler, chat session, conversation cache, JSON, web UI
   shaders/     GLSL compute shaders (one file per weight format / operator)
-  tests/       test_matvec, test_tokenizer, test_server.py
-  tools/       chat, server, run_tokens (--profile/--dump), bench_matvec, bench_bandwidth
+  tests/       test_matvec, test_matmul, test_qsa_select, test_tokenizer, test_server.py
+  tools/       chat, server, run_tokens (--prefill/--profile/--dump), bench_matvec, bench_bandwidth
 scripts/     start-server.ps1
 ```
 
@@ -52,6 +63,9 @@ processes its new tokens.
 ## Validation
 
 - `test_matvec`: every weight format (13 types, plain / expert-id variants) vs gguf-py dequantization.
+- `test_matmul`: the batched (prefill) matmuls - plain, grouped by expert, fused gate+up - vs the matvec.
+- `test_qsa_select`: the indexer's top-k block selection vs a CPU reference.
+- `run_tokens --prefill`: last-token logits / greedy continuation vs feeding the prompt one token at a time.
 - `reference/compare_engine.py`: engine checkpoints vs the float32 reference (~5e-4 relative).
 - `test_tokenizer`: 22 multilingual / special-token cases vs llama.cpp's tokenizer.
 - `engine/tests/test_server.py`: streaming + context reuse through the HTTP API.
@@ -60,5 +74,4 @@ processes its new tokens.
 
 - Context: 32768 tokens by default (--ctx); beyond 2048 tokens QSA attends to
   the 512 top-scoring 4-token blocks chosen by the lightning indexer.
-- Prompts are processed one token at a time (~30 tok/s); batched prefill is future work.
 - Text only; no tool calls.

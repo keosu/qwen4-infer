@@ -7,6 +7,7 @@
 #include "vk/commands.h"
 
 #include <map>
+#include <tuple>
 #include <utility>
 
 namespace qwen4 {
@@ -53,10 +54,11 @@ public:
     // MoE with tokens grouped by expert: `groups` = offs[n_expert+1] then the
     // assignment list (a = token*n_used + slot) ordered by expert. X row of a is
     // a (x_per_assignment) or a / n_used; Y row is a. With `up` (adjacent to
-    // `w`, same shape) the output is silu(w.x) * (up.x).
+    // `w`, same shape) the output is silu(w.x) * (up.x). `max_items`: bound on
+    // the assignments of one expert (= tokens in the chunk).
     void record_matmul_grouped(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                                const QMatrix& w, const QMatrix* up, const vkc::BufferRange& groups,
-                               uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x,
+                               uint32_t max_items, uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x,
                                uint32_t x_stride, bool x_per_assignment, const vkc::BufferRange& y,
                                uint32_t y_stride);
 
@@ -65,9 +67,10 @@ public:
     static std::string shader_for(gguf::Type t, Variant v);  // e.g. "matvec_iq3_s_id.spv"
 
 private:
-    const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, Variant v);
+    // `tile`: tokens per thread of the batched matmul variants (TN), 0 = default
+    const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, uint32_t tile = 0);
     vkc::Buffer grids_;
-    std::map<std::pair<gguf::Type, Variant>, vkc::Pipeline> pipelines_;
+    std::map<std::tuple<gguf::Type, Variant, uint32_t>, vkc::Pipeline> pipelines_;
 };
 
 }  // namespace qwen4

@@ -46,7 +46,7 @@ layout(push_constant) uniform Push {
 } pc;
 #endif
 
-#ifdef SHMEM_WORDS
+#if defined(SHMEM_WORDS) && !defined(MATMUL)  // the matmul needs shared memory for its tiles
 shared uint sgrid[SHMEM_WORDS];
 uint gridw(uint i) { return sgrid[i - SHMEM_BASE]; }
 #else

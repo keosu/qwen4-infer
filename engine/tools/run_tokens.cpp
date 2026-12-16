@@ -5,11 +5,13 @@
 // with the Python reference (reference/compare_engine.py).
 //
 // Usage: run_tokens MODEL.gguf NGRAM.gguf --tokens 760,6511,314 [--gen 8] [--dump out.bin] [--profile]
-//        [--ctx N] [--text-file prompt.txt]
+//        [--ctx N] [--text-file prompt.txt] [--prefill]
+// --prefill feeds the prompt with Model::prefill (batched) instead of step().
 #include "host/tokenizer.h"
 #include "model/qwen4.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -26,7 +28,8 @@ int main(int argc, char** argv) {
     std::vector<int32_t> tokens;
     int gen = 8;
     std::string dump;
-    bool profile = false;
+    bool profile = false, prefill = false;
+    size_t max_tokens = 0;  // truncate the prompt
     uint32_t ctx = 32768;
     std::string text_file;
     for (int i = 3; i < argc; ++i) {
@@ -40,6 +43,10 @@ int main(int argc, char** argv) {
             ctx = (uint32_t)std::stoul(argv[++i]);
         } else if (a == "--text-file" && i + 1 < argc) {
             text_file = argv[++i];
+        } else if (a == "--max-tokens" && i + 1 < argc) {
+            max_tokens = std::stoul(argv[++i]);
+        } else if (a == "--prefill") {
+            prefill = true;
         } else if (a == "--profile") {
             profile = true;
         } else if (a == "--dump" && i + 1 < argc) {
@@ -55,6 +62,7 @@ int main(int argc, char** argv) {
         tokens = tok.encode(text);
         std::printf("%s: %zu tokens\n", text_file.c_str(), tokens.size());
     }
+    if (max_tokens && tokens.size() > max_tokens) tokens.resize(max_tokens);
     qwen4::Model model(argv[1], argv[2], ctx, !dump.empty(), profile);
     const int n_vocab = model.config().n_vocab;
     std::ofstream dbin, didx;
@@ -66,8 +74,21 @@ int main(int argc, char** argv) {
     std::vector<int32_t> feed = tokens;
     double total_ms = 0, total_host = 0, total_wall = 0;
     int steps = 0;
-    for (size_t i = 0; i < feed.size() && i < tokens.size() + gen; ++i) {
-        const float* logits = model.step(feed[i]);
+    const float* prefill_logits = nullptr;
+    size_t start = 0;
+    if (prefill) {
+        const auto t0 = std::chrono::steady_clock::now();
+        prefill_logits = model.prefill(tokens);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("prefill: %zu tokens in %.0f ms (%.1f tok/s)\n", tokens.size(), ms, tokens.size() * 1e3 / ms);
+        const auto& st = model.last_prefill_stats();
+        std::printf("  recording %.0f ms, inputs (embeddings + PLE rows) %.0f ms, GPU %.0f ms\n", st.record_ms,
+                    st.inputs_ms, st.gpu_ms);
+        start = tokens.size() - 1;
+    }
+    for (size_t i = start; i < feed.size() && i < tokens.size() + gen; ++i) {
+        const float* logits = prefill_logits ? prefill_logits : model.step(feed[i]);
+        prefill_logits = nullptr;
         total_ms += model.last_step_gpu_ms();
         total_host += model.last_step_host_ms();
         total_wall += model.last_step_wall_ms();
@@ -101,6 +122,7 @@ int main(int argc, char** argv) {
     std::printf("\nmean GPU time per step: %.1f ms\n", total_ms / std::max(steps, 1));
     std::printf("mean step() wall time: %.1f ms (CPU input prep %.2f ms)\n", total_wall / std::max(steps, 1),
                 total_host / std::max(steps, 1));
+    if (prefill && profile) std::printf("\nlast prefill chunk:"), model.print_profile(true);
     model.print_profile();  // per-stage breakdown of the last step (with --profile)
     return 0;
 }

@@ -80,18 +80,14 @@ GenerateResult Conversation::generate(const std::vector<Message>& messages, cons
         throw std::runtime_error("prompt (" + std::to_string(prompt.size()) + " tokens) exceeds the context");
 
     const double t0 = now_s();
-    const float* logits = nullptr;
-    for (size_t i = ctx_.size(); i < prompt.size(); ++i) {
-        logits = model_.step(prompt[i]);
-        ctx_.push_back(prompt[i]);
-        ++r.prompt_fed;
-    }
-    if (!logits) {  // nothing new to feed (identical request): replay the last token
+    if (ctx_.size() == prompt.size()) {  // nothing new to feed (identical request): start over
         model_.reset();
         ctx_.clear();
-        for (int32_t t : prompt) logits = model_.step(t), ctx_.push_back(t);
-        r.prompt_fed = (int)prompt.size();
     }
+    const std::vector<int32_t> fresh(prompt.begin() + (std::ptrdiff_t)ctx_.size(), prompt.end());
+    const float* logits = model_.prefill(fresh);  // batched
+    ctx_.insert(ctx_.end(), fresh.begin(), fresh.end());
+    r.prompt_fed = (int)fresh.size();
     r.prompt_seconds = now_s() - t0;
 
     // the assistant turn's exact tokens, from the generation prompt on

@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
     DescriptorPool pool = DescriptorPool::create(ctx, 1024, 8192);
     Recorder rec = Recorder::create(ctx);
     std::mt19937 rng(3);
-    const uint32_t T = 13, n_used = 2;
+    const uint32_t T = 70, n_used = 2;  // > one token tile
 
     std::ifstream manifest(std::string(argv[2]) + "/manifest.txt");
     int fails = 0;
@@ -76,9 +76,8 @@ int main(int argc, char** argv) {
         rec.begin(ctx);
         for (uint32_t i = 0; i < T; ++i) mv.record(ctx, rec, pool, m, x, i * K, y_ref, i * rows);
         mv.record_matmul(ctx, rec, pool, m, T, x, 0, K, y_mm, 0, rows);
-        mv.record_matmul_grouped(ctx, rec, pool, both, nullptr, groups, 2, n_used, x, K, false, y_g, rows);
-        const bool gu_ok = K <= 2048;  // the fused gate+up path is for the MoE gate/up (K = 2048)
-        if (gu_ok) mv.record_matmul_grouped(ctx, rec, pool, m, &up, groups1, 1, n_used, x, K, false, y_gu, rows);
+        mv.record_matmul_grouped(ctx, rec, pool, both, nullptr, groups, T, 2, n_used, x, K, false, y_g, rows);
+        mv.record_matmul_grouped(ctx, rec, pool, m, &up, groups1, T * n_used, 1, n_used, x, K, false, y_gu, rows);
         rec.end();
         rec.submit_and_wait(ctx);
 
@@ -95,7 +94,7 @@ int main(int argc, char** argv) {
                     e_gu = std::max(e_gu, (double)std::fabs(y_gu.data<float>()[(i * n_used + sl) * rows + r] - gu));
                 }
             }
-        e_mm /= scale, e_g /= scale, e_gu = gu_ok ? e_gu / scale_gu : 0.0;
+        e_mm /= scale, e_g /= scale, e_gu /= scale_gu;
         const bool ok = e_mm < 1e-4 && e_g < 1e-4 && e_gu < 1e-4;
         fails += !ok;
         std::printf("%-8s %-30s %6u %6u %10.1e %10.1e %10.1e %s\n", type.c_str(), name.c_str(), rows, K, e_mm, e_g,

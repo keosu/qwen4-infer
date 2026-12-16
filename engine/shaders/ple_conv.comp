@@ -1,0 +1,24 @@
+#version 450
+// PLE n-gram injection, pass 2, for token t = workgroup y (position pos = params[0] + t):
+//   conv[c] = sum_k w[c][k] * hist[pos - (K-1-k)*D][c]     (depthwise, dilation D)
+//   res[t][c] += gated[t][c] + silu(conv[c])
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Res { float res[]; };              // [t][hc*n]
+layout(std430, binding = 1) readonly buffer Gated { float gated[]; }; // [t][hc*n]
+layout(std430, binding = 2) readonly buffer Aux { float aux[]; };     // conv weights [hc*n][K]
+layout(std430, binding = 3) readonly buffer Hist { float hist[]; };   // [ring][hc*n]
+layout(std430, binding = 4) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push { uint row, cw_off, K, D, ring; } pc;
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (c >= pc.row) return;
+    const uint pos = params[0] + t;
+    float conv = 0.0;
+    for (uint k = 0; k < pc.K; ++k) {
+        const uint back = (pc.K - 1 - k) * pc.D;
+        if (back <= pos) conv += aux[pc.cw_off + c * pc.K + k] * hist[((pos - back) % pc.ring) * pc.row + c];
+    }
+    res[t * pc.row + c] += gated[t * pc.row + c] + silu(conv);
+}

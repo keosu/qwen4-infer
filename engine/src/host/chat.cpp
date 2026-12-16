@@ -1,5 +1,6 @@
 #include "host/chat.h"
 
+#include <algorithm>
 #include <chrono>
 #include <stdexcept>
 
@@ -40,13 +41,10 @@ void ChatSession::reset() {
 const float* ChatSession::feed(const std::vector<int32_t>& tokens, ChatStats& st) {
     const double t0 = now_s();
     const float* logits = nullptr;
-    for (int32_t t : tokens) {
-        if (model_.n_past() >= model_.max_ctx()) {
-            st.context_full = true;
-            break;
-        }
-        logits = model_.step(t);
-    }
+    const size_t room = model_.max_ctx() - model_.n_past();
+    if (tokens.size() > room) st.context_full = true;
+    const size_t n = std::min(tokens.size(), room);
+    if (n > 0) logits = model_.prefill(std::vector<int32_t>(tokens.begin(), tokens.begin() + n));  // batched
     st.prompt_tokens += (int)tokens.size();
     st.prompt_seconds += now_s() - t0;
     return logits;

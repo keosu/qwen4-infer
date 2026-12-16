@@ -1,0 +1,18 @@
+#version 450
+// Advances the GDN conv state after a chunk of T tokens: the new state is the
+// last 3 inputs (from the chunk, or from the old state when T < 3).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer In { float qkv[]; };   // [t][in_stride]
+layout(std430, binding = 1) buffer State { float st[]; };          // [3][dim]
+layout(push_constant) uniform Push { uint dim, in_stride, T; } pc;
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.dim) return;
+    float v[3];
+    for (int i = 0; i < 3; ++i) {
+        const int j = int(pc.T) - 3 + i;
+        v[i] = j >= 0 ? qkv[uint(j) * pc.in_stride + c] : st[uint(3 + j) * pc.dim + c];
+    }
+    for (uint i = 0; i < 3; ++i) st[i * pc.dim + c] = v[i];
+}

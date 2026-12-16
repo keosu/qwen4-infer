@@ -1,0 +1,54 @@
+#version 450
+// PLE n-gram injection, pass 1, for token t = workgroup y (position params[0] + t)
+// and hyper-connection stream s = workgroup x:
+//   key_s   = rmsnorm(key[t][s]) * norm_key[s]           (key = ple_key @ emb)
+//   query_s = rmsnorm(res[t][s]) * norm_query[s]
+//   gate_s  = sigmoid(sign(d) * sqrt(max(|d|, 1e-6))),  d = key_s . query_s / sqrt(n)
+//   gated[t][s] = value[t] * gate_s                         (value = ple_value @ emb)
+//   hist[pos % ring][s] = rmsnorm(gated[t][s]) * norm_conv[s]
+// Pass 2 (ple_conv.comp) needs the history of earlier tokens of the same chunk.
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Res { float res[]; };   // [t][hc][n]
+layout(std430, binding = 1) readonly buffer Key { float key[]; };   // [t][hc][n]
+layout(std430, binding = 2) readonly buffer Val { float val[]; };   // [t][n]
+layout(std430, binding = 3) readonly buffer Aux { float aux[]; };   // norm_key, norm_query, norm_conv
+layout(std430, binding = 4) buffer Hist { float hist[]; };          // [ring][hc*n]
+layout(std430, binding = 5) writeonly buffer Gated { float gated[]; };  // [t][hc][n]
+layout(std430, binding = 6) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push {
+    uint n, hc, nk_off, nq_off, nc_off, ring;
+    float eps;
+} pc;
+
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint pos = params[0] + t;
+    const uint row = pc.hc * pc.n;
+    const uint base = t * row + s * pc.n;   // this token's stream s in res / key / gated
+    const uint wbase = s * pc.n;            // stream s in the weights / history row
+
+    float kk = 0.0, qq = 0.0;
+    for (uint i = tid; i < pc.n; i += 256) {
+        kk += key[base + i] * key[base + i];
+        qq += res[base + i] * res[base + i];
+    }
+    const float kscale = inversesqrt(wg_sum(kk) / float(pc.n) + pc.eps);
+    const float qscale = inversesqrt(wg_sum(qq) / float(pc.n) + pc.eps);
+
+    float dot_kq = 0.0;
+    for (uint i = tid; i < pc.n; i += 256)
+        dot_kq += key[base + i] * kscale * aux[pc.nk_off + wbase + i] * res[base + i] * qscale * aux[pc.nq_off + wbase + i];
+    const float d = wg_sum(dot_kq) * inversesqrt(float(pc.n));
+    const float gate = sigmoid(sign(d) * sqrt(max(abs(d), 1e-6)));
+
+    float gg = 0.0;
+    for (uint i = tid; i < pc.n; i += 256) gg += val[t * pc.n + i] * gate * val[t * pc.n + i] * gate;
+    const float gscale = inversesqrt(wg_sum(gg) / float(pc.n) + pc.eps);
+
+    for (uint i = tid; i < pc.n; i += 256) {
+        const float g = val[t * pc.n + i] * gate;
+        gated[base + i] = g;
+        hist[(pos % pc.ring) * row + wbase + i] = g * gscale * aux[pc.nc_off + wbase + i];
+    }
+}

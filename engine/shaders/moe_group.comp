@@ -1,0 +1,36 @@
+#version 450
+// Groups a chunk's MoE assignments by expert (counting sort) for the batched
+// expert matmuls. Input ids[a] for assignments a = token * n_used + slot.
+// Output groups = offs[0 .. n_expert] (prefix sums of the counts) followed by
+// the assignment list ordered by expert.
+#include "ops_common.glsl"
+layout(local_size_x = 1024) in;
+layout(std430, binding = 0) readonly buffer Ids { uint ids[]; };
+layout(std430, binding = 1) writeonly buffer G { uint groups[]; };
+layout(push_constant) uniform Push { uint n_assign, n_expert; } pc;
+
+shared uint cnt[256];
+shared uint offs[257];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    for (uint e = t; e < pc.n_expert; e += 1024) cnt[e] = 0;
+    barrier();
+    for (uint a = t; a < pc.n_assign; a += 1024) atomicAdd(cnt[ids[a]], 1u);
+    barrier();
+    if (t == 0) {
+        uint run = 0;
+        for (uint e = 0; e < pc.n_expert; ++e) {
+            offs[e] = run;
+            run += cnt[e];
+            cnt[e] = 0;  // reused as the per-expert write cursor
+        }
+        offs[pc.n_expert] = run;
+    }
+    barrier();
+    for (uint e = t; e <= pc.n_expert; e += 1024) groups[e] = offs[e];
+    for (uint a = t; a < pc.n_assign; a += 1024) {
+        const uint e = ids[a];
+        groups[pc.n_expert + 1 + offs[e] + atomicAdd(cnt[e], 1u)] = a;
+    }
+}

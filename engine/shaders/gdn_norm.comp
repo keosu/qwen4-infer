@@ -1,0 +1,17 @@
+#version 450
+// Gated rmsnorm of the Gated DeltaNet output, per token t = workgroup y and
+// value head h = workgroup x:   o = rmsnorm(o) * ssm_norm * sigmoid(z_h)
+#include "ops_common.glsl"
+layout(local_size_x = 128) in;   // = dv
+layout(std430, binding = 0) buffer Out { float o[]; };                // [t][hv*dv]
+layout(std430, binding = 1) readonly buffer Z { float z[]; };         // [t][z_stride] (z at z_off)
+layout(std430, binding = 2) readonly buffer Aux { float aux[]; };     // ssm_norm
+layout(push_constant) uniform Push { uint hv, dv, z_off, z_stride, norm_off; float eps; } pc;
+
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, j = gl_LocalInvocationID.x;
+    const uint i = t * pc.hv * pc.dv + h * pc.dv + j;
+    const float v = o[i];
+    const float rms = inversesqrt(wg_sum(v * v) / float(pc.dv) + pc.eps);
+    o[i] = v * rms * aux[pc.norm_off + j] * sigmoid(z[t * pc.z_stride + pc.z_off + h * pc.dv + j]);
+}

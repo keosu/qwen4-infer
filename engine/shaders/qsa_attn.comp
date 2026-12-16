@@ -1,52 +1,104 @@
 #version 450
-// Attention of one query token over the selected cached tokens
-// (list[0 .. count[0]), written by qsa_select.comp). Workgroup = one q head;
-// GQA kv head = h / (n_head/n_kv). KV cache is f16.
-//   out[h] = softmax(q.K / sqrt(D)) V  *  sigmoid(gate[h])
+// Attention of query token t = workgroup y over its selected cached positions
+// (list[t][0 .. count[t]), written by qsa_select.comp). Workgroup x = one KV
+// head and its G = n_head / n_kv query heads (GQA), so every K / V row is read
+// once for all G heads. KV cache is f16.
+//   out[h] = softmax(q_h . K / sqrt(D)) V  *  sigmoid(gate[h])
+// Positions are processed in tiles of P with an online softmax:
+//   1. scores: 4 threads per position, 64 dims each, G dots -> sc[g][p]
+//   2. per head: tile max / exp / sum (one subgroup per head), rescale factor
+//   3. thread = dim d: acc[g] = acc[g] * rescale[g] + sum_p sc[g][p] * V[p][d]
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #include "ops_common.glsl"
 layout(local_size_x = 256) in;   // = head_dim
 layout(constant_id = 0) const uint MAX_SEL = 2052;  // indexer top-k + kpool
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
-layout(std430, binding = 1) readonly buffer KC { float16_t kc[]; };
+layout(std430, binding = 1) readonly buffer KC { uvec4 kc4[]; };   // f16 x 8 per uvec4
 layout(std430, binding = 2) readonly buffer VC { float16_t vc[]; };
 layout(std430, binding = 3) readonly buffer QG { float qg[]; };   // gate = second half of each head
 layout(std430, binding = 4) writeonly buffer Out { float o[]; };
 layout(std430, binding = 5) readonly buffer L { uint list[]; };
 layout(std430, binding = 6) readonly buffer C { uint count[]; };
-layout(push_constant) uniform Push { uint head_dim, n_head, n_kv; } pc;
+layout(push_constant) uniform Push { uint head_dim, n_head, n_kv, list_stride; } pc;
 
-shared float qsh[256];
-shared float score[MAX_SEL];
+#define G 8     // query heads per KV head
+#define D 256   // head dim
+#define P 64    // positions per tile
+
+shared vec4 qsh[G * D / 4];
+shared float sc[G * P];
+shared uint pos_sh[P];
+shared float m_sh[G], l_sh[G], rescale_sh[G];
 
 void main() {
-    const uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, D = pc.head_dim;
-    const uint kvh = h / (pc.n_head / pc.n_kv);
-    const uint n = min(count[0], MAX_SEL);
-    qsh[tid] = q[h * D + tid];
-    barrier();
-
+    const uint kvh = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint n = min(count[t], MAX_SEL);
+    const uint lb = t * pc.list_stride;
     const float inv = inversesqrt(float(D));
-    float m = -3.402823e38;
-    for (uint i = tid; i < n; i += 256) {
-        const uint kb = (list[i] * pc.n_kv + kvh) * D;
-        float s = 0.0;
-        for (uint d = 0; d < D; ++d) s += qsh[d] * float(kc[kb + d]);
-        s *= inv;
-        score[i] = s;
-        m = max(m, s);
-    }
-    m = wg_max(m);
-    float sum = 0.0;
-    for (uint i = tid; i < n; i += 256) {
-        const float e = exp(score[i] - m);
-        score[i] = e;
-        sum += e;
-    }
-    sum = wg_sum(sum);   // includes a barrier, so all scores are visible below
+    [[unroll]] for (uint g = 0; g < G; ++g)  // q pre-scaled by 1/sqrt(D)
+        qsh[(g * D + tid) / 4][tid % 4] = q[(t * pc.n_head + kvh * G + g) * D + tid] * inv;
+    if (tid < G) m_sh[tid] = -3.402823e38, l_sh[tid] = 0.0;
 
-    float acc = 0.0;
-    for (uint i = 0; i < n; ++i) acc += score[i] * float(vc[(list[i] * pc.n_kv + kvh) * D + tid]);
-    o[h * D + tid] = acc / sum * sigmoid(qg[h * 2 * D + D + tid]);
+    float acc[G];
+    [[unroll]] for (uint g = 0; g < G; ++g) acc[g] = 0.0;
+
+    for (uint p0 = 0; p0 < n; p0 += P) {
+        const uint np = min(P, n - p0);
+        if (tid < np) pos_sh[tid] = list[lb + p0 + tid];
+        barrier();  // pos_sh written
+
+        // 1. scores: position p = tid / 4, dims [quarter * 64, +64)
+        {
+            const uint p = tid / 4, quarter = tid % 4;
+            float s[G];
+            [[unroll]] for (uint g = 0; g < G; ++g) s[g] = 0.0;
+            if (p < np) {
+                const uint kb = ((pos_sh[p] * pc.n_kv + kvh) * D + quarter * 64) / 8;
+                [[unroll]] for (uint u = 0; u < 8; ++u) {
+                    const uvec4 w = kc4[kb + u];
+                    const vec4 k0 = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+                    const vec4 k1 = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+                    const uint d4 = (quarter * 64 + u * 8) / 4;
+                    [[unroll]] for (uint g = 0; g < G; ++g)
+                        s[g] += dot(k0, qsh[g * D / 4 + d4]) + dot(k1, qsh[g * D / 4 + d4 + 1]);
+                }
+            }
+            [[unroll]] for (uint g = 0; g < G; ++g) {
+                const float v = subgroupClusteredAdd(s[g], 4);
+                if (quarter == 0) sc[g * P + p] = p < np ? v : -3.402823e38;
+            }
+        }
+        barrier();
+
+        // 2. online softmax per head: subgroup w handles heads w, w + 4 (64 lanes = P)
+        for (uint g = gl_SubgroupID; g < G; g += gl_NumSubgroups) {
+            const uint lane = gl_SubgroupInvocationID;
+            const float v = sc[g * P + lane];
+            const float m_new = max(m_sh[g], subgroupMax(v));
+            const float e = lane < np ? exp(v - m_new) : 0.0;
+            sc[g * P + lane] = e;
+            const float sum = subgroupAdd(e);
+            if (subgroupElect()) {
+                const float r = exp(m_sh[g] - m_new);
+                rescale_sh[g] = r;
+                l_sh[g] = l_sh[g] * r + sum;
+                m_sh[g] = m_new;
+            }
+        }
+        barrier();
+
+        // 3. values: thread = dim tid
+        [[unroll]] for (uint g = 0; g < G; ++g) acc[g] *= rescale_sh[g];
+        for (uint p = 0; p < np; ++p) {
+            const float v = float(vc[(pos_sh[p] * pc.n_kv + kvh) * D + tid]);
+            [[unroll]] for (uint g = 0; g < G; ++g) acc[g] += sc[g * P + p] * v;
+        }
+        barrier();  // sc / pos_sh / rescale_sh consumed before the next tile
+    }
+    [[unroll]] for (uint g = 0; g < G; ++g) {
+        const uint h = kvh * G + g;
+        o[(t * pc.n_head + h) * D + tid] = acc[g] / l_sh[g] * sigmoid(qg[(t * pc.n_head + h) * 2 * D + D + tid]);
+    }
 }

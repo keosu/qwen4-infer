@@ -1,18 +1,19 @@
 #version 450
-// MoE output: y[i] = sum_e w[e] * down[e][i] + sigmoid(shared_gate) * shared[i]
+// MoE output for token t = workgroup y:
+//   y[t][i] = sum_e w[t][e] * down[t*n_used + e][i] + sigmoid(shared_gate[t]) * shared[t][i]
 #include "ops_common.glsl"
 layout(local_size_x = 256) in;
-layout(std430, binding = 0) readonly buffer D { float down[]; };   // [n_used][n]
-layout(std430, binding = 1) readonly buffer W { float wts[]; };
-layout(std430, binding = 2) readonly buffer S { float sh[]; };     // shared expert output [n]
-layout(std430, binding = 3) readonly buffer SG { float sg[]; };    // shared gate logit [1]
+layout(std430, binding = 0) readonly buffer D { float down[]; };   // [assignment][n]
+layout(std430, binding = 1) readonly buffer W { float wts[]; };    // [t][n_used]
+layout(std430, binding = 2) readonly buffer S { float sh[]; };     // [t][n]
+layout(std430, binding = 3) readonly buffer SG { float sg[]; };    // [t]
 layout(std430, binding = 4) writeonly buffer Y { float y[]; };
 layout(push_constant) uniform Push { uint n, n_used; } pc;
 
 void main() {
-    const uint i = gl_GlobalInvocationID.x;
+    const uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
     if (i >= pc.n) return;
     float s = 0.0;
-    for (uint e = 0; e < pc.n_used; ++e) s += wts[e] * down[e * pc.n + i];
-    y[i] = s + sigmoid(sg[0]) * sh[i];
+    for (uint e = 0; e < pc.n_used; ++e) s += wts[t * pc.n_used + e] * down[(t * pc.n_used + e) * pc.n + i];
+    y[t * pc.n + i] = s + sigmoid(sg[t]) * sh[t * pc.n + i];
 }

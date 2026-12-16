@@ -1,7 +1,7 @@
 #version 450
-// QSA block selection for the current token (n_tok = params[1] tokens so far):
-// writes the list of attended token positions to `list` and its length to
-// count[0].
+// QSA block selection for token t = workgroup x, which sees n_tok = params[0] + t + 1
+// positions: writes the attended positions to list[t * list_stride ..] and their
+// number to count[t].
 //
 //   n_blocks = n_tok / kpool complete blocks are visible; the incomplete tail
 //   (n_tok % kpool most recent tokens) is always attended.
@@ -19,11 +19,12 @@ layout(std430, binding = 0) readonly buffer S { float score[]; };
 layout(std430, binding = 1) writeonly buffer L { uint list[]; };
 layout(std430, binding = 2) writeonly buffer C { uint count[]; };
 layout(std430, binding = 3) readonly buffer Params { uint params[]; };
-layout(push_constant) uniform Push { uint kpool, max_blocks; } pc;
+layout(push_constant) uniform Push { uint kpool, max_blocks, score_stride, list_stride; } pc;
 
 shared uint sg_tot[16];  // per-subgroup totals for the workgroup scan
 
-uint key(uint b) { return floatBitsToUint(score[b]) & 0x7FFFFFFFu; }  // treat -0.0 as 0
+uint score_base;  // set in main: this token's row of scores
+uint key(uint b) { return floatBitsToUint(score[score_base + b]) & 0x7FFFFFFFu; }  // treat -0.0 as 0
 
 // workgroup-wide count of `flag`
 uint wg_count(bool flag) { return uint(wg_sum(flag ? 1.0 : 0.0) + 0.5); }
@@ -45,14 +46,16 @@ uint wg_exclusive(bool flag, out uint total) {
 }
 
 void main() {
-    const uint t = gl_LocalInvocationID.x;
-    const uint n_tok = params[1];
+    const uint t = gl_LocalInvocationID.x, tok = gl_WorkGroupID.x;
+    const uint n_tok = params[0] + tok + 1;
+    const uint lb = tok * pc.list_stride;
+    score_base = tok * pc.score_stride;
     const uint n_blocks = n_tok / pc.kpool;
     const uint tail_start = n_blocks * pc.kpool;
 
     if (n_blocks <= pc.max_blocks) {  // dense: every token
-        for (uint i = t; i < n_tok; i += 1024) list[i] = i;
-        if (t == 0) count[0] = n_tok;
+        for (uint i = t; i < n_tok; i += 1024) list[lb + i] = i;
+        if (t == 0) count[tok] = n_tok;
         return;
     }
 
@@ -80,13 +83,13 @@ void main() {
         uint sel_total;
         const uint slot = out_base + wg_exclusive(sel, sel_total);
         if (sel)
-            for (uint j = 0; j < pc.kpool; ++j) list[slot * pc.kpool + j] = b * pc.kpool + j;
+            for (uint j = 0; j < pc.kpool; ++j) list[lb + slot * pc.kpool + j] = b * pc.kpool + j;
         out_base += sel_total;
         eq_seen += eq_total;
     }
 
     // 3. the incomplete tail block
     const uint tail = n_tok - tail_start;
-    if (t < tail) list[pc.max_blocks * pc.kpool + t] = tail_start + t;
-    if (t == 0) count[0] = pc.max_blocks * pc.kpool + tail;
+    if (t < tail) list[lb + pc.max_blocks * pc.kpool + t] = tail_start + t;
+    if (t == 0) count[tok] = pc.max_blocks * pc.kpool + tail;
 }

@@ -1,52 +1,70 @@
 #version 450
-// Gated DeltaNet recurrent step for one token. Workgroup = one value head h;
-// thread j owns column j of the head's state S[i][j] (dk x dv).
+// Gated DeltaNet recurrent steps for the T tokens of a chunk, in order.
+// The columns of a head's state S[i][j] (dk x dv = 128 x 128) evolve
+// independently, so a head is split over 4 workgroups of 32 columns; a column
+// is held by 4 adjacent threads, 32 rows each, in registers. Per token:
 //   q, k = l2norm(conv q/k of key head h % hk);  beta = sigmoid(b_h)
 //   decay = exp(softplus(a_h + dt_bias_h) * ssm_a_h)
 //   S *= decay;  delta = (v - k^T S) * beta;  S += k delta^T;  o = q^T S / sqrt(dk)
-//   out = rmsnorm(o) * ssm_norm * sigmoid(z_h)
+// The gated rmsnorm of o follows in gdn_norm.comp (it needs all columns).
+#extension GL_KHR_shader_subgroup_clustered : require
 #include "ops_common.glsl"
-layout(local_size_x = 128) in;   // = dv
-layout(std430, binding = 0) readonly buffer Conv { float conv[]; };   // q | k | v after conv
-layout(std430, binding = 1) readonly buffer BA { float ba[]; };       // beta(hv) | alpha(hv)
-layout(std430, binding = 2) readonly buffer Z { float z[]; };         // qkvz projection (z at z_off)
-layout(std430, binding = 3) buffer S { float S_[]; };                 // [hv][dk][dv]
-layout(std430, binding = 4) readonly buffer Aux { float aux[]; };     // dt_bias, ssm_a, ssm_norm
-layout(std430, binding = 5) writeonly buffer Out { float o[]; };      // [hv][dv]
+layout(local_size_x = 128) in;   // = dk: one q/k element per thread
+layout(std430, binding = 0) readonly buffer Conv { float conv[]; };   // [t][conv_dim]: q | k | v after conv
+layout(std430, binding = 1) readonly buffer BA { float ba[]; };       // [t][2*hv]: beta | alpha
+layout(std430, binding = 2) buffer S { float S_[]; };                 // [hv][dk][dv]
+layout(std430, binding = 3) readonly buffer Aux { float aux[]; };     // dt_bias, ssm_a
+layout(std430, binding = 4) writeonly buffer Out { float o[]; };      // [t][hv*dv]
 layout(push_constant) uniform Push {
-    uint hk, hv, dk, dv, key_dim, z_off, dt_off, a_off, norm_off;
+    uint hk, hv, dk, dv, key_dim, dt_off, a_off;
     float eps;
+    uint T, conv_dim;
 } pc;
+
+#define COLS 32   // columns per workgroup
+#define ROWS 32   // state rows per thread (dk / 4)
 
 shared float qs[128], ks[128];
 
 void main() {
-    const uint h = gl_WorkGroupID.x, j = gl_LocalInvocationID.x, kh = h % pc.hk;
+    const uint h = gl_WorkGroupID.x / (pc.dv / COLS), cblk = gl_WorkGroupID.x % (pc.dv / COLS);
+    const uint tid = gl_LocalInvocationID.x, kh = h % pc.hk;
+    const uint col = cblk * COLS + tid / 4, r0 = (tid % 4) * ROWS;
+    const float dt_bias = aux[pc.dt_off + h], a = aux[pc.a_off + h];
 
-    const float qv = conv[kh * pc.dk + j];
-    const float kv = conv[pc.key_dim + kh * pc.dk + j];
-    const float qn = wg_sum(qv * qv), kn = wg_sum(kv * kv);
-    qs[j] = qv * inversesqrt(qn + pc.eps);
-    ks[j] = kv * inversesqrt(kn + pc.eps);
-    barrier();
+    float s[ROWS];
+    const uint sbase = (h * pc.dk + r0) * pc.dv + col;
+    [[unroll]] for (uint i = 0; i < ROWS; ++i) s[i] = S_[sbase + i * pc.dv];
 
-    const float beta = sigmoid(ba[h]);
-    const float decay = exp(softplus(ba[pc.hv + h] + aux[pc.dt_off + h]) * aux[pc.a_off + h]);
-    const float vj = conv[2 * pc.key_dim + h * pc.dv + j];
-    const uint base = h * pc.dk * pc.dv + j;
+    for (uint t = 0; t < pc.T; ++t) {
+        const uint cb = t * pc.conv_dim;
+        const float qv = conv[cb + kh * pc.dk + tid];
+        const float kv = conv[cb + pc.key_dim + kh * pc.dk + tid];
+        const float qn = wg_sum(qv * qv), kn = wg_sum(kv * kv);
+        qs[tid] = qv * inversesqrt(qn + pc.eps);
+        ks[tid] = kv * inversesqrt(kn + pc.eps);
+        barrier();
 
-    float kS = 0.0;
-    for (uint i = 0; i < pc.dk; ++i) kS += S_[base + i * pc.dv] * decay * ks[i];
-    const float delta = (vj - kS) * beta;
+        const float beta = sigmoid(ba[t * 2 * pc.hv + h]);
+        const float decay = exp(softplus(ba[t * 2 * pc.hv + pc.hv + h] + dt_bias) * a);
+        const float vj = conv[cb + 2 * pc.key_dim + h * pc.dv + col];
 
-    float acc = 0.0;
-    for (uint i = 0; i < pc.dk; ++i) {
-        const float s = S_[base + i * pc.dv] * decay + ks[i] * delta;
-        S_[base + i * pc.dv] = s;
-        acc += s * qs[i];
+        float kS = 0.0;
+        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+            s[i] *= decay;
+            kS += s[i] * ks[r0 + i];
+        }
+        kS = subgroupClusteredAdd(kS, 4);
+        const float delta = (vj - kS) * beta;
+
+        float acc = 0.0;
+        [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+            s[i] += ks[r0 + i] * delta;
+            acc += s[i] * qs[r0 + i];
+        }
+        acc = subgroupClusteredAdd(acc, 4);
+        if (tid % 4 == 0) o[t * pc.hv * pc.dv + h * pc.dv + col] = acc * inversesqrt(float(pc.dk));
+        barrier();  // qs / ks are rewritten by the next token
     }
-    acc *= inversesqrt(float(pc.dk));
-
-    const float rms = inversesqrt(wg_sum(acc * acc) / float(pc.dv) + pc.eps);
-    o[h * pc.dv + j] = acc * rms * aux[pc.norm_off + j] * sigmoid(z[pc.z_off + h * pc.dv + j]);
+    [[unroll]] for (uint i = 0; i < ROWS; ++i) S_[sbase + i * pc.dv] = s[i];
 }

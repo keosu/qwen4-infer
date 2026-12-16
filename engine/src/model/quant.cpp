@@ -25,8 +25,6 @@ struct PushMM {
     uint32_t K, N, T, x_offset, x_stride, y_offset, y_stride;
     uint32_t expert_stride, n_used, x_per_assignment, up_offset, n_expert;
 };
-constexpr uint32_t kMMRows = 2;  // rows per thread in the batched matmul
-constexpr uint32_t kMMTile = 8;  // tokens per tile
 
 // IEEE half bits of a small integer value (|v| < 2048, exactly representable).
 uint16_t half_of_int(int v) {
@@ -56,6 +54,21 @@ uint32_t rows_per_thread(Matvec::Variant v) {
     static const uint32_t dense = env_or("QWEN4_MV_ROWS_DENSE", 2);
     static const uint32_t moe = env_or("QWEN4_MV_ROWS_MOE", 1);
     return v == Matvec::Variant::Plain ? dense : moe;
+}
+// Batched matmul (tiled GEMM, matmul_main.glsl): each thread computes TM rows
+// x TN tokens, a workgroup 16*TM rows x 16*TN tokens. Dense (MM) and MoE
+// (MMId / MMGateUp: few tokens per expert) differ;
+// QWEN4_MM_{ROWS,TILE}_{DENSE,MOE} override them for tuning.
+uint32_t mm_rows(Matvec::Variant v) {
+    static const uint32_t dense = env_or("QWEN4_MM_ROWS_DENSE", 4), moe = env_or("QWEN4_MM_ROWS_MOE", 4);
+    return v == Matvec::Variant::MM ? dense : moe;
+}
+uint32_t mm_tile(Matvec::Variant v) {
+    static const uint32_t dense = env_or("QWEN4_MM_TILE_DENSE", 4), moe = env_or("QWEN4_MM_TILE_MOE", 2);
+    return v == Matvec::Variant::MM ? dense : moe;
+}
+void check_mm_k(uint32_t K) {
+    if (K % 32) throw std::runtime_error("matmul: K=" + std::to_string(K) + " not a multiple of 32");
 }
 
 // One thread per 32-element sub-block and ROWS rows: a workgroup covers
@@ -122,13 +135,13 @@ void Matvec::destroy(const vkc::Context& ctx) {
     grids_.destroy(ctx);
 }
 
-const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, Variant v) {
-    auto key = std::make_pair(t, v);
+const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, uint32_t tile) {
+    auto key = std::make_tuple(t, v, tile);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
     const bool mm = v == Variant::MM || v == Variant::MMId || v == Variant::MMGateUp;
     const uint32_t n_buf = v == Variant::Plain || v == Variant::MM ? 4u : mm ? 6u : 5u;
-    const std::vector<uint32_t> spec = mm ? std::vector<uint32_t>{kMMRows, kMMTile}
+    const std::vector<uint32_t> spec = mm ? std::vector<uint32_t>{mm_rows(v), tile ? tile : mm_tile(v)}
                                           : std::vector<uint32_t>{rows_per_thread(v)};
     vkc::PipelineDesc d{shader_for(t, v), n_buf, mm ? (uint32_t)sizeof(PushMM) : (uint32_t)sizeof(Push), spec,
                         kSubgroup};
@@ -173,19 +186,26 @@ void Matvec::record_gate_up(const vkc::Context& ctx, vkc::Recorder& rec, vkc::De
 void Matvec::record_matmul(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                            const QMatrix& w, uint32_t T, const vkc::BufferRange& x, uint32_t x_off,
                            uint32_t x_stride, const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride) {
-    const uint32_t rows = rows_per_workgroup(w.K, kMMRows);
-    const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::MM);
+    check_mm_k(w.K);
+    // Few rows (e.g. the 8192 -> 260 hyper-connection projection): smaller
+    // token tiles, so there are enough workgroups to fill the GPU.
+    const uint32_t bm = 16 * mm_rows(Variant::MM), row_tiles = (w.N + bm - 1) / bm;
+    uint32_t tn = mm_tile(Variant::MM);
+    while (tn > 1 && row_tiles * ((T + 16 * tn - 1) / (16 * tn)) < 128) tn /= 2;
+    const uint32_t bn = 16 * tn;
+    const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::MM, tn);
     VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_)});
     PushMM pc{w.K, w.N, T, x_off, x_stride, y_off, y_stride, 0, 0, 0, 0, 0};
-    rec.dispatch(p, set, &pc, (w.N + rows - 1) / rows);
+    rec.dispatch(p, set, &pc, (w.N + bm - 1) / bm, (T + bn - 1) / bn);
 }
 
 void Matvec::record_matmul_grouped(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                                    const QMatrix& w, const QMatrix* up, const vkc::BufferRange& groups,
-                                   uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x,
+                                   uint32_t max_items, uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x,
                                    uint32_t x_stride, bool x_per_assignment, const vkc::BufferRange& y,
                                    uint32_t y_stride) {
-    const uint32_t rows = rows_per_workgroup(w.K, kMMRows);
+    check_mm_k(w.K);
+    const uint32_t bm = 16 * mm_rows(Variant::MMId), bn = 16 * mm_tile(Variant::MMId);
     uint32_t up_offset = 0;
     vkc::BufferRange wr = w.data;
     if (up) {
@@ -198,7 +218,7 @@ void Matvec::record_matmul_grouped(const vkc::Context& ctx, vkc::Recorder& rec, 
     VkDescriptorSet set = pool.bind(ctx, p, {wr, x, y, vkc::BufferRange(grids_), groups, groups});
     PushMM pc{w.K, w.N, 0, 0, x_stride, 0, y_stride, w.expert_stride, n_used, x_per_assignment ? 1u : 0u,
               up_offset, n_expert};
-    rec.dispatch(p, set, &pc, (w.N + rows - 1) / rows, n_expert);
+    rec.dispatch(p, set, &pc, (w.N + bm - 1) / bm, n_expert, (max_items + bn - 1) / bn);
 }
 
 }  // namespace qwen4

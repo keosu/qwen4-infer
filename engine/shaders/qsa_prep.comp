@@ -1,17 +1,18 @@
 #version 450
-// QSA projections post-processing for one token at position pos = params[0]:
-//   workgroups 0..n_head-1          : q head  -> rmsnorm * q_norm, RoPE  -> qout
-//   n_head .. n_head+n_kv-1         : k head  -> rmsnorm * k_norm, RoPE  -> kcache[pos] (f16)
-//   n_head+n_kv .. n_head+2*n_kv-1  : v head  -> vcache[pos] (f16)
+// QSA projections post-processing for token t = workgroup y at position
+// pos = params[0] + t:
+//   workgroups x 0..n_head-1          : q head  -> rmsnorm * q_norm, RoPE  -> qout[t]
+//   n_head .. n_head+n_kv-1           : k head  -> rmsnorm * k_norm, RoPE  -> kcache[pos] (f16)
+//   n_head+n_kv .. n_head+2*n_kv-1    : v head  -> vcache[pos] (f16)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "ops_common.glsl"
 layout(local_size_x = 256) in;   // = head_dim
-layout(std430, binding = 0) readonly buffer QG { float qg[]; };   // [n_head][2*head_dim] = q | gate
-layout(std430, binding = 1) readonly buffer K { float kin[]; };   // [n_kv][head_dim]
+layout(std430, binding = 0) readonly buffer QG { float qg[]; };   // [t][n_head][2*head_dim] = q | gate
+layout(std430, binding = 1) readonly buffer K { float kin[]; };   // [t][n_kv][head_dim]
 layout(std430, binding = 2) readonly buffer V { float vin[]; };
 layout(std430, binding = 3) readonly buffer Aux { float aux[]; };  // q_norm, k_norm
-layout(std430, binding = 4) writeonly buffer QO { float qout[]; }; // [n_head][head_dim]
+layout(std430, binding = 4) writeonly buffer QO { float qout[]; }; // [t][n_head][head_dim]
 layout(std430, binding = 5) buffer KC { float16_t kc[]; };        // [ctx][n_kv][head_dim]
 layout(std430, binding = 6) buffer VC { float16_t vc[]; };
 layout(std430, binding = 7) readonly buffer Params { uint params[]; };
@@ -24,20 +25,21 @@ shared float rope_buf[256];
 #include "rope.glsl"
 
 void main() {
-    const uint g = gl_WorkGroupID.x, d = gl_LocalInvocationID.x, D = pc.head_dim;
-    const uint pos = params[0];
+    const uint g = gl_WorkGroupID.x, t = gl_WorkGroupID.y, d = gl_LocalInvocationID.x, D = pc.head_dim;
+    const uint pos = params[0] + t;
+    const uint kv_in = t * pc.n_kv * D;
     if (g >= pc.n_head + pc.n_kv) {                       // value head: plain copy
         const uint h = g - pc.n_head - pc.n_kv;
-        vc[(pos * pc.n_kv + h) * D + d] = float16_t(vin[h * D + d]);
+        vc[(pos * pc.n_kv + h) * D + d] = float16_t(vin[kv_in + h * D + d]);
         return;
     }
     const bool is_q = g < pc.n_head;
     const uint h = is_q ? g : g - pc.n_head;
-    const float v = is_q ? qg[h * 2 * D + d] : kin[h * D + d];
+    const float v = is_q ? qg[(t * pc.n_head + h) * 2 * D + d] : kin[kv_in + h * D + d];
     const float scale = inversesqrt(wg_sum(v * v) / float(D) + pc.eps);
     rope_buf[d] = v * scale * aux[(is_q ? pc.qn_off : pc.kn_off) + d];
     barrier();
     const float r = rope_at(d, float(pos), pc.n_rot, pc.rope_base);
-    if (is_q) qout[h * D + d] = r;
+    if (is_q) qout[(t * pc.n_head + h) * D + d] = r;
     else kc[(pos * pc.n_kv + h) * D + d] = float16_t(r);
 }

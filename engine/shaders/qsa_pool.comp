@@ -1,0 +1,32 @@
+#version 450
+// Pooled indexer keys of the blocks completed by a chunk of T tokens at
+// positions pos0 .. pos0+T-1 (pos0 = params[0]). Workgroup x = j-th candidate
+// block b = pos0/kpool + j; it is pooled iff its last position falls in the chunk:
+//   pooled[b] = RoPE( rmsnorm(mean(raw[b*kpool .. b*kpool+kpool-1])) * k_norm , b*kpool )
+#include "ops_common.glsl"
+layout(local_size_x = 128) in;   // = idx_dim
+layout(std430, binding = 0) readonly buffer Raw { float raw[]; };     // [ctx][idx_dim]
+layout(std430, binding = 1) readonly buffer Aux { float aux[]; };     // k_norm
+layout(std430, binding = 2) writeonly buffer Pooled { float pooled[]; };
+layout(std430, binding = 3) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push {
+    uint dim, kpool, n_rot, kn_off, T;
+    float rope_base, eps;
+} pc;
+
+shared float rope_buf[128];
+#include "rope.glsl"
+
+void main() {
+    const uint d = gl_LocalInvocationID.x, pos0 = params[0];
+    const uint b = pos0 / pc.kpool + gl_WorkGroupID.x;
+    const uint last = (b + 1) * pc.kpool - 1;
+    if (last < pos0 || last >= pos0 + pc.T) return;  // uniform: block not completed by this chunk
+    float m = 0.0;
+    for (uint j = 0; j < pc.kpool; ++j) m += raw[(b * pc.kpool + j) * pc.dim + d];
+    m /= float(pc.kpool);
+    const float scale = inversesqrt(wg_sum(m * m) / float(pc.dim) + pc.eps);
+    rope_buf[d] = m * scale * aux[pc.kn_off + d];
+    barrier();
+    pooled[b * pc.dim + d] = rope_at(d, float(b * pc.kpool), pc.n_rot, pc.rope_base);
+}

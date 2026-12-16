@@ -1,19 +1,20 @@
 #version 450
-// out[r] = rmsnorm(in[r]) * w[r]   for rows r = workgroup id (row length n).
-// w_stride = 0 shares one weight vector between all rows.
+// out[r] = rmsnorm(in[r]) * w[r % w_period]   for rows r = workgroup id (row length n).
+// Rows are consecutive (token-major: row = t * w_period + stream); w_stride = 0
+// shares one weight vector between all rows.
 #include "ops_common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer In { float src[]; };
 layout(std430, binding = 1) readonly buffer W { float w[]; };
 layout(std430, binding = 2) writeonly buffer Out { float dst[]; };
 layout(push_constant) uniform Push {
-    uint n, in_off, w_off, w_stride, out_off;
+    uint n, in_off, w_off, w_stride, out_off, w_period;
     float eps;
 } pc;
 
 void main() {
     const uint r = gl_WorkGroupID.x;
-    const uint ib = pc.in_off + r * pc.n, wb = pc.w_off + r * pc.w_stride, ob = pc.out_off + r * pc.n;
+    const uint ib = pc.in_off + r * pc.n, wb = pc.w_off + (r % pc.w_period) * pc.w_stride, ob = pc.out_off + r * pc.n;
     float ss = 0.0;
     for (uint i = gl_LocalInvocationID.x; i < pc.n; i += 256) ss += src[ib + i] * src[ib + i];
     const float scale = inversesqrt(wg_sum(ss) / float(pc.n) + pc.eps);
