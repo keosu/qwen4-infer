@@ -81,7 +81,17 @@ target_link_libraries(run_tokens PRIVATE qwen4core)
 add_executable(chat tools/chat.cpp)
 target_link_libraries(chat PRIVATE qwen4core)
 
-add_executable(server tools/server.cpp)
+# The web UI (web/index.html) is embedded into the server as a byte array.
+set(WEB_UI_HEADER ${CMAKE_BINARY_DIR}/generated/web_ui_data.h)
+add_custom_command(
+  OUTPUT ${WEB_UI_HEADER}
+  COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/web/index.html -DOUT=${WEB_UI_HEADER}
+          -DNAME=kWebUi -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/web/index.html ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
+  COMMENT "embed web/index.html"
+  VERBATIM)
+add_executable(server tools/server.cpp ${WEB_UI_HEADER})
+target_include_directories(server PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(server PRIVATE qwen4core ws2_32)
 
 add_executable(inspect_model tools/inspect_model.cpp)

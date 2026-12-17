@@ -30,7 +30,7 @@ struct Message {
 
 struct GenerateResult {
     std::string content, reasoning;
-    std::string finish_reason;  // "stop" | "length"
+    std::string finish_reason;  // "stop" | "length" | "cancelled"
     int prompt_tokens = 0;      // tokens in the rendered prompt
     int prompt_fed = 0;         // of those, actually processed (the rest was reused)
     int completion_tokens = 0;
@@ -42,9 +42,10 @@ public:
     Conversation(Model& model, const Tokenizer& tok);
 
     // Renders `messages` (+ generation prompt), brings the model to that state,
-    // then generates. on_text(text, is_reasoning) streams complete UTF-8 text.
+    // then generates. on_text(text, is_reasoning) streams complete UTF-8 text;
+    // returning false (e.g. the client went away) stops the generation.
     GenerateResult generate(const std::vector<Message>& messages, const std::string& effort, Sampler& sampler,
-                            int max_tokens, const std::function<void(const std::string&, bool)>& on_text);
+                            int max_tokens, const std::function<bool(const std::string&, bool)>& on_text);
 
 private:
     std::vector<int32_t> render(const std::vector<Message>& messages, const std::string& effort) const;
@@ -55,6 +56,14 @@ private:
     std::vector<int32_t> ctx_;  // tokens currently in the model state
     // (trimmed reasoning, trimmed content) -> exact tokens of that assistant turn
     std::map<std::pair<std::string, std::string>, std::vector<int32_t>> generated_;
+    // Cancelled turns (client disconnected): the client holds a prefix of the
+    // text, missing the last token or two the server generated before noticing.
+    struct Cancelled {
+        std::string reasoning, content;  // trimmed, as generated
+        std::vector<int32_t> tokens;
+    };
+    std::vector<Cancelled> cancelled_;   // most recent last
+    const std::vector<int32_t>* find_cancelled(const std::string& reasoning, const std::string& content) const;
 };
 
 }  // namespace qwen4

@@ -32,8 +32,9 @@ engine/
   src/vk/      thin Vulkan layer: device, buffers, pipelines, command recording
   src/gguf/    GGUF reader (chunked file reads, no whole-file mapping)
   src/model/   config, weight store (repacking, arenas), matvec kernels, Qwen4 decoder
-  src/host/    tokenizer, sampler, chat session, conversation cache, JSON, web UI
+  src/host/    tokenizer, sampler, chat session, conversation cache, JSON
   shaders/     GLSL compute shaders (one file per weight format / operator)
+  web/         index.html: the chat UI (embedded into server.exe at build time, cmake/embed.cmake)
   tests/       test_matvec, test_matmul, test_qsa_select, test_tokenizer, test_server.py
   tools/       chat, server, run_tokens (--prefill/--profile/--dump), bench_matvec, bench_bandwidth
 scripts/     start-server.ps1
@@ -61,7 +62,14 @@ powershell -File scripts\start-server.ps1
 `/v1/chat/completions` accepts `messages`, `stream`, `max_tokens`, `temperature`,
 `top_p`, `top_k`, `seed` and `reasoning_effort`; replies carry `content` and
 `reasoning_content`. A request that extends the previous conversation only
-processes its new tokens.
+processes its new tokens; a streaming client that disconnects stops the generation
+(and the next request still reuses the state). `GET /props` returns the model name
+and context size.
+
+The web UI keeps chats in the browser (localStorage): sidebar with new / search /
+rename / delete, markdown, code blocks (scrollable, copy, sandboxed HTML / SVG
+preview), live tok/s while generating, stop, regenerate, edit-and-resend, settings
+(temperature, max tokens, system prompt, light / dark theme).
 
 ## Validation
 

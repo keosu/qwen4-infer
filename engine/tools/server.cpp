@@ -1,17 +1,19 @@
 // OpenAI-compatible HTTP server + a small web chat UI.
 //
-//   GET  /                      chat page (src/host/web_ui.h)
+//   GET  /                      chat page (engine/web/index.html, embedded at build time)
 //   GET  /v1/models             model list
+//   GET  /props                 model name, context size, tokens in the model state
 //   POST /v1/chat/completions   messages, stream, max_tokens, temperature, top_p,
 //                               top_k, seed, reasoning_effort (xhigh|high|low|off)
 //
 // One request at a time (single user); the conversation state is reused across
 // requests when the new conversation extends the previous one (host/conversation.h).
+// A streaming request whose client disconnects stops generating.
 //
 // Usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 32768]
 #include "host/conversation.h"
 #include "host/json.h"
-#include "host/web_ui.h"
+#include "web_ui_data.h"  // generated from engine/web/index.html (cmake/embed.cmake)
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -137,8 +139,9 @@ struct Server {
         GenerateResult r;
         try {
             r = conv.generate(messages, effort, sampler, max_tokens, [&](const std::string& text, bool reasoning) {
-                if (stream)
-                    send_all(s, chunk(std::string(reasoning ? "\"reasoning_content\":" : "\"content\":") + json::quote(text), "", ""));
+                if (!stream) return true;
+                return send_all(s, chunk(std::string(reasoning ? "\"reasoning_content\":" : "\"content\":") +
+                                             json::quote(text), "", ""));  // false: client gone -> stop
             });
         } catch (const std::exception& e) {
             if (stream) send_all(s, "data: " + error_json(e.what()) + "\n\n");
@@ -176,7 +179,12 @@ struct Server {
         if (!read_request(s, req)) return;
         if (req.method == "OPTIONS") send_all(s, response(204, "text/plain", ""));
         else if (req.method == "GET" && (req.path == "/" || req.path == "/index.html"))
-            send_all(s, response(200, "text/html; charset=utf-8", kWebUi));
+            send_all(s, response(200, "text/html; charset=utf-8",
+                                 std::string(reinterpret_cast<const char*>(kWebUi), kWebUi_size)));
+        else if (req.method == "GET" && req.path == "/props")
+            send_all(s, response(200, "application/json",
+                                 "{\"model\":\"Qwen4-35B-A3B\",\"n_ctx\":" + std::to_string(model.max_ctx()) +
+                                     ",\"n_past\":" + std::to_string(model.n_past()) + "}"));
         else if (req.method == "GET" && req.path == "/v1/models")
             send_all(s, response(200, "application/json",
                                  "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4\",\"object\":\"model\",\"owned_by\":\"local\"}]}"));
