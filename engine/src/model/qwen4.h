@@ -33,7 +33,7 @@ struct Checkpoint {
 
 class Model {
 public:
-    static constexpr uint32_t kPrefillChunk = 512;  // tokens per prefill pass
+    static constexpr uint32_t kPrefillChunk = 1024;  // tokens per prefill pass
 
     // `max_ctx`: context length (KV / indexer caches). Beyond the indexer's
     // top-k tokens, attention runs over the selected blocks (sparse).

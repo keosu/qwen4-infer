@@ -9,6 +9,7 @@
 #include <map>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace qwen4 {
 
@@ -64,13 +65,23 @@ public:
 
     const vkc::Buffer& grids() const { return grids_; }
     enum class Variant { Plain, Ids, GateUp, MM, MMId, MMGateUp };
-    static std::string shader_for(gguf::Type t, Variant v);  // e.g. "matvec_iq3_s_id.spv"
+    // e.g. "matvec_iq3_s_id.spv"; `coop`: cooperative-matrix matmul ("_mmc*")
+    static std::string shader_for(gguf::Type t, Variant v, bool coop = false);
+    bool coop() const { return coop_; }  // batched matmuls on cooperative matrices (WMMA)
 
 private:
-    // `tile`: tokens per thread of the batched matmul variants (TN), 0 = default
-    const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, uint32_t tile = 0);
+    // Tile shape of a batched matmul: a workgroup covers bm rows x bn tokens;
+    // `spec` = the shader's specialization constants.
+    struct MMShape {
+        uint32_t bm, bn;
+        bool coop;
+        std::vector<uint32_t> spec;
+    };
+    MMShape mm_shape(Variant v, uint32_t K, uint32_t N, uint32_t T) const;
+    const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, const MMShape* mm = nullptr);
     vkc::Buffer grids_;
-    std::map<std::tuple<gguf::Type, Variant, uint32_t>, vkc::Pipeline> pipelines_;
+    bool coop_ = false;
+    std::map<std::tuple<gguf::Type, Variant, bool, std::vector<uint32_t>>, vkc::Pipeline> pipelines_;
 };
 
 }  // namespace qwen4

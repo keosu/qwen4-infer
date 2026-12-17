@@ -13,13 +13,16 @@ readable Python/NumPy reference implementation for validation.
 | prompt processing (prefill) | tok/s |
 |---|---|
 | this engine, one token at a time (before batching) | ~28 |
-| this engine, batched (3.6K-token prompt, chunks of 512) | ~250 |
+| this engine, batched, fp32 tiled GEMM (QWEN4_NO_COOPMAT=1) | ~250 |
+| this engine, batched, cooperative matrices (WMMA, default) | ~410-435 |
 
-Prefill runs the same layer code with batched kernels: a tiled GEMM per weight
-format (weights decoded once per token tile), MoE tokens grouped by expert, and
-attention / recurrence kernels that loop over the chunk's tokens. On this GPU it
-is bound by fp32 ALU throughput (~2 TFLOP/s in the matmuls); cooperative-matrix
-(WMMA) kernels are the next step.
+Prefill runs the same layer code with batched kernels, in chunks of up to 1024
+tokens: per weight format a GEMM that decodes the weights into shared memory as
+f16 and multiplies on the matrix units (16x16x16 f16 -> f32, VK_KHR_cooperative_matrix),
+MoE tokens grouped by expert, and attention / recurrence kernels that loop over
+the chunk's tokens. GPUs without cooperative matrices use an fp32 tiled GEMM.
+The f16 inputs shift prompt log-probs slightly (top candidates ~0.1-0.5 vs
+feeding tokens one by one; greedy continuations match in the tests).
 
 ## Layout
 
@@ -63,7 +66,8 @@ processes its new tokens.
 ## Validation
 
 - `test_matvec`: every weight format (13 types, plain / expert-id variants) vs gguf-py dequantization.
-- `test_matmul`: the batched (prefill) matmuls - plain, grouped by expert, fused gate+up - vs the matvec.
+- `test_matmul`: the batched (prefill) matmuls - plain, grouped by expert, fused gate+up - vs the matvec
+  (WMMA path: f16 tolerance; QWEN4_NO_COOPMAT=1 tests the fp32 path).
 - `test_qsa_select`: the indexer's top-k block selection vs a CPU reference.
 - `run_tokens --prefill`: last-token logits / greedy continuation vs feeding the prompt one token at a time.
 - `reference/compare_engine.py`: engine checkpoints vs the float32 reference (~5e-4 relative).

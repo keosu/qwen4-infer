@@ -4,6 +4,7 @@
 #include "model/iq_tables.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -71,6 +72,20 @@ void check_mm_k(uint32_t K) {
     if (K % 32) throw std::runtime_error("matmul: K=" + std::to_string(K) + " not a multiple of 32");
 }
 
+// Cooperative-matrix matmul (matmul_coop.glsl): spec {SG_M, TMT, TNT}, a
+// workgroup covers 16*TMT*SG_M rows x 16*TNT*(4/SG_M) tokens. Must fit the
+// 32 KB of shared memory: (BM [x2 with gate+up] + BN) * 144 B + 4 KB.
+// QWEN4_MMC_{DENSE,MOE,GU}="sg_m,tmt,tnt" override the defaults for tuning.
+struct CoopCfg { uint32_t sg_m, tmt, tnt; };
+uint32_t coop_bm(CoopCfg c) { return 16 * c.tmt * c.sg_m; }
+uint32_t coop_bn(CoopCfg c) { return 16 * c.tnt * (4 / c.sg_m); }
+CoopCfg env_cfg(const char* name, CoopCfg def) {
+    const char* e = std::getenv(name);
+    CoopCfg c = def;
+    if (e && std::sscanf(e, "%u,%u,%u", &c.sg_m, &c.tmt, &c.tnt) != 3) c = def;
+    return c;
+}
+
 // One thread per 32-element sub-block and ROWS rows: a workgroup covers
 // (256 / (K/32)) * ROWS rows. K/32 must be a power of two <= 256.
 uint32_t rows_per_workgroup(uint32_t K, uint32_t rows_per_thr) {
@@ -81,7 +96,7 @@ uint32_t rows_per_workgroup(uint32_t K, uint32_t rows_per_thr) {
 }
 }  // namespace
 
-std::string Matvec::shader_for(gguf::Type t, Variant v) {
+std::string Matvec::shader_for(gguf::Type t, Variant v, bool coop) {
     using gguf::Type;
     const char* base = nullptr;
     switch (t) {
@@ -105,14 +120,15 @@ std::string Matvec::shader_for(gguf::Type t, Variant v) {
         case Variant::Plain: return std::string(base) + ".spv";
         case Variant::Ids: return std::string(base) + "_id.spv";
         case Variant::GateUp: return std::string(base) + "_gu.spv";
-        case Variant::MM: return std::string(base) + "_mm.spv";
-        case Variant::MMId: return std::string(base) + "_mm_id.spv";
-        case Variant::MMGateUp: return std::string(base) + "_mm_gu.spv";
+        case Variant::MM: return std::string(base) + (coop ? "_mmc.spv" : "_mm.spv");
+        case Variant::MMId: return std::string(base) + (coop ? "_mmc_id.spv" : "_mm_id.spv");
+        case Variant::MMGateUp: return std::string(base) + (coop ? "_mmc_gu.spv" : "_mm_gu.spv");
     }
     return {};
 }
 
 void Matvec::init(const vkc::Context& ctx) {
+    coop_ = ctx.coopmat_f16;
     grids_ = vkc::Buffer::create(ctx, GRID_WORDS * 4, vkc::MemKind::DeviceLocal);
     auto* g = grids_.data<uint32_t>();
     std::memset(g, 0, GRID_WORDS * 4);
@@ -135,16 +151,44 @@ void Matvec::destroy(const vkc::Context& ctx) {
     grids_.destroy(ctx);
 }
 
-const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, uint32_t tile) {
-    auto key = std::make_tuple(t, v, tile);
+Matvec::MMShape Matvec::mm_shape(Variant v, uint32_t K, uint32_t N, uint32_t T) const {
+    if (coop_ && K % 64 == 0) {
+        CoopCfg c{};
+        if (v == Variant::MM) {
+            // the largest tile that still gives the GPU enough workgroups
+            static const CoopCfg dense = env_cfg("QWEN4_MMC_DENSE", {2, 4, 2});
+            const CoopCfg options[] = {dense, {2, 2, 2}, {1, 2, 1}, {1, 1, 1}};
+            for (const CoopCfg& o : options) {
+                c = o;
+                if (((N + coop_bm(o) - 1) / coop_bm(o)) * ((T + coop_bn(o) - 1) / coop_bn(o)) >= 128) break;
+            }
+        } else if (v == Variant::MMId) {
+            static const CoopCfg moe = env_cfg("QWEN4_MMC_MOE", {2, 2, 1});
+            c = moe;
+        } else {
+            static const CoopCfg gu = env_cfg("QWEN4_MMC_GU", {4, 1, 2});
+            c = gu;
+        }
+        return {coop_bm(c), coop_bn(c), true, {c.sg_m, c.tmt, c.tnt}};
+    }
+    check_mm_k(K);
+    uint32_t tm = mm_rows(v), tn = mm_tile(v);
+    if (v == Variant::MM) {  // few rows (e.g. 8192 -> 260): smaller token tiles for more workgroups
+        const uint32_t row_tiles = (N + 16 * tm - 1) / (16 * tm);
+        while (tn > 1 && row_tiles * ((T + 16 * tn - 1) / (16 * tn)) < 128) tn /= 2;
+    }
+    return {16 * tm, 16 * tn, false, {tm, tn}};
+}
+
+const vkc::Pipeline& Matvec::pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, const MMShape* mm) {
+    const bool coop = mm && mm->coop;
+    const std::vector<uint32_t> spec = mm ? mm->spec : std::vector<uint32_t>{rows_per_thread(v)};
+    auto key = std::make_tuple(t, v, coop, spec);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end()) return it->second;
-    const bool mm = v == Variant::MM || v == Variant::MMId || v == Variant::MMGateUp;
     const uint32_t n_buf = v == Variant::Plain || v == Variant::MM ? 4u : mm ? 6u : 5u;
-    const std::vector<uint32_t> spec = mm ? std::vector<uint32_t>{mm_rows(v), tile ? tile : mm_tile(v)}
-                                          : std::vector<uint32_t>{rows_per_thread(v)};
-    vkc::PipelineDesc d{shader_for(t, v), n_buf, mm ? (uint32_t)sizeof(PushMM) : (uint32_t)sizeof(Push), spec,
-                        kSubgroup};
+    vkc::PipelineDesc d{shader_for(t, v, coop), n_buf, mm ? (uint32_t)sizeof(PushMM) : (uint32_t)sizeof(Push),
+                        spec, kSubgroup};
     return pipelines_.emplace(key, vkc::Pipeline::create(ctx, d)).first->second;
 }
 
@@ -186,14 +230,9 @@ void Matvec::record_gate_up(const vkc::Context& ctx, vkc::Recorder& rec, vkc::De
 void Matvec::record_matmul(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                            const QMatrix& w, uint32_t T, const vkc::BufferRange& x, uint32_t x_off,
                            uint32_t x_stride, const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride) {
-    check_mm_k(w.K);
-    // Few rows (e.g. the 8192 -> 260 hyper-connection projection): smaller
-    // token tiles, so there are enough workgroups to fill the GPU.
-    const uint32_t bm = 16 * mm_rows(Variant::MM), row_tiles = (w.N + bm - 1) / bm;
-    uint32_t tn = mm_tile(Variant::MM);
-    while (tn > 1 && row_tiles * ((T + 16 * tn - 1) / (16 * tn)) < 128) tn /= 2;
-    const uint32_t bn = 16 * tn;
-    const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::MM, tn);
+    const MMShape sh = mm_shape(Variant::MM, w.K, w.N, T);
+    const uint32_t bm = sh.bm, bn = sh.bn;
+    const vkc::Pipeline& p = pipeline(ctx, w.type, Variant::MM, &sh);
     VkDescriptorSet set = pool.bind(ctx, p, {w.data, x, y, vkc::BufferRange(grids_)});
     PushMM pc{w.K, w.N, T, x_off, x_stride, y_off, y_stride, 0, 0, 0, 0, 0};
     rec.dispatch(p, set, &pc, (w.N + bm - 1) / bm, (T + bn - 1) / bn);
@@ -204,8 +243,8 @@ void Matvec::record_matmul_grouped(const vkc::Context& ctx, vkc::Recorder& rec, 
                                    uint32_t max_items, uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x,
                                    uint32_t x_stride, bool x_per_assignment, const vkc::BufferRange& y,
                                    uint32_t y_stride) {
-    check_mm_k(w.K);
-    const uint32_t bm = 16 * mm_rows(Variant::MMId), bn = 16 * mm_tile(Variant::MMId);
+    const MMShape sh = mm_shape(up ? Variant::MMGateUp : Variant::MMId, w.K, w.N, max_items);
+    const uint32_t bm = sh.bm, bn = sh.bn;
     uint32_t up_offset = 0;
     vkc::BufferRange wr = w.data;
     if (up) {
@@ -214,7 +253,7 @@ void Matvec::record_matmul_grouped(const vkc::Context& ctx, vkc::Recorder& rec, 
         up_offset = (uint32_t)w.data.size;
         wr = vkc::BufferRange(*w.data.buffer, w.data.offset, w.data.size + up->data.size);
     }
-    const vkc::Pipeline& p = pipeline(ctx, w.type, up ? Variant::MMGateUp : Variant::MMId);
+    const vkc::Pipeline& p = pipeline(ctx, w.type, up ? Variant::MMGateUp : Variant::MMId, &sh);
     VkDescriptorSet set = pool.bind(ctx, p, {wr, x, y, vkc::BufferRange(grids_), groups, groups});
     PushMM pc{w.K, w.N, 0, 0, x_stride, 0, y_stride, w.expert_stride, n_used, x_per_assignment ? 1u : 0u,
               up_offset, n_expert};

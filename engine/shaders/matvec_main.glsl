@@ -1,4 +1,6 @@
-#ifdef MATMUL
+#if defined(MATMUL) && defined(COOPMAT)
+#include "matmul_coop.glsl"
+#elif defined(MATMUL)
 #include "matmul_main.glsl"
 #else
 // Generic matvec driver.

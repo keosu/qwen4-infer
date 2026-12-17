@@ -1,6 +1,7 @@
 #include "vk/context.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -95,6 +96,27 @@ Context Context::create(bool validation) {
     vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n, avail.data());
     if (has_extension(avail, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
         dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // cooperative matrices (prefill matmuls): enabled if 16x16x16 f16 -> f32 is supported
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    if (has_extension(avail, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && !std::getenv("QWEN4_NO_COOPMAT")) {
+        auto get = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
+            c.instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+        uint32_t np = 0;
+        if (get) get(c.phys, &np, nullptr);
+        std::vector<VkCooperativeMatrixPropertiesKHR> props(np, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+        if (np) get(c.phys, &np, props.data());
+        for (const auto& p : props)
+            if (p.MSize == 16 && p.NSize == 16 && p.KSize == 16 && p.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                p.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && p.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                p.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && p.scope == VK_SCOPE_SUBGROUP_KHR)
+                c.coopmat_f16 = true;
+        if (c.coopmat_f16) {
+            dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            coop.cooperativeMatrix = VK_TRUE;
+            coop.pNext = feats.pNext;
+            feats.pNext = &coop;
+        }
+    }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -110,8 +132,9 @@ Context Context::create(bool validation) {
     VK_CHECK(vkCreateDevice(c.phys, &dci, nullptr, &c.device));
     vkGetDeviceQueue(c.device, c.queue_family, 0, &c.queue);
 
-    std::printf("GPU: %s | subgroup %u-%u | timestamp %.1f ns/tick\n", c.props.deviceName,
-                c.subgroup_min, c.subgroup_max, c.timestamp_period_ns);
+    std::printf("GPU: %s | subgroup %u-%u | timestamp %.1f ns/tick%s\n", c.props.deviceName,
+                c.subgroup_min, c.subgroup_max, c.timestamp_period_ns,
+                c.coopmat_f16 ? " | cooperative matrix f16" : "");
     return c;
 }
 
@@ -129,6 +152,33 @@ uint32_t Context::find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags wan
         if ((type_bits & (1u << i)) && (f & want) == want && (f & avoid) == 0) return i;
     }
     throw std::runtime_error("no matching memory type");
+}
+
+void Context::print_cooperative_matrix_properties() const {
+    auto get = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
+        instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    if (!get) {
+        std::printf("no VK_KHR_cooperative_matrix\n");
+        return;
+    }
+    uint32_t n = 0;
+    get(phys, &n, nullptr);
+    std::vector<VkCooperativeMatrixPropertiesKHR> props(n, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+    get(phys, &n, props.data());
+    auto name = [](VkComponentTypeKHR t) {
+        switch (t) {
+            case VK_COMPONENT_TYPE_FLOAT16_KHR: return "f16";
+            case VK_COMPONENT_TYPE_FLOAT32_KHR: return "f32";
+            case VK_COMPONENT_TYPE_SINT8_KHR: return "s8";
+            case VK_COMPONENT_TYPE_UINT8_KHR: return "u8";
+            case VK_COMPONENT_TYPE_SINT32_KHR: return "s32";
+            case VK_COMPONENT_TYPE_UINT32_KHR: return "u32";
+            default: return "other";
+        }
+    };
+    for (const auto& p : props)
+        std::printf("  M%u N%u K%u  A %s  B %s  C %s  result %s  scope %d\n", p.MSize, p.NSize, p.KSize,
+                    name(p.AType), name(p.BType), name(p.CType), name(p.ResultType), (int)p.scope);
 }
 
 void Context::print_memory_budget() const {

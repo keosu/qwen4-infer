@@ -24,6 +24,7 @@ int main(int argc, char** argv) {
     }
     gguf::File model({argv[1]});
     Context ctx = Context::create();
+    ctx.print_cooperative_matrix_properties();
     qwen4::Matvec mv;
     mv.init(ctx);
     DescriptorPool pool = DescriptorPool::create(ctx, 1024, 8192);
@@ -95,7 +96,8 @@ int main(int argc, char** argv) {
                 }
             }
         e_mm /= scale, e_g /= scale, e_gu /= scale_gu;
-        const bool ok = e_mm < 1e-4 && e_g < 1e-4 && e_gu < 1e-4;
+        const double tol = mv.coop() ? 2e-3 : 1e-4;  // cooperative matrices take f16 inputs
+        const bool ok = e_mm < tol && e_g < tol && e_gu < tol;
         fails += !ok;
         std::printf("%-8s %-30s %6u %6u %10.1e %10.1e %10.1e %s\n", type.c_str(), name.c_str(), rows, K, e_mm, e_g,
                     e_gu, ok ? "ok" : "FAIL");

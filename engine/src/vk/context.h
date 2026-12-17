@@ -29,6 +29,8 @@ struct Context {
     VkPhysicalDeviceMemoryProperties mem_props{};
     uint32_t subgroup_min = 0, subgroup_max = 0;
     float timestamp_period_ns = 1.0f;  // nanoseconds per timestamp tick
+    // VK_KHR_cooperative_matrix with 16x16x16 f16 x f16 -> f32 (subgroup scope)
+    bool coopmat_f16 = false;
 
     // Creates the context on the first discrete-or-integrated GPU found.
     // `validation` enables VK_LAYER_KHRONOS_validation (slow; for debugging).
@@ -42,6 +44,8 @@ struct Context {
 
     // Prints per-heap size / budget / usage (VK_EXT_memory_budget).
     void print_memory_budget() const;
+    // Prints the cooperative matrix shapes / types the GPU supports.
+    void print_cooperative_matrix_properties() const;
 };
 
 }  // namespace vkc
