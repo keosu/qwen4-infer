@@ -9,6 +9,14 @@ readable Python/NumPy reference implementation for validation.
 | llama.cpp b13171 Vulkan | ~24 |
 | this engine, GPU time per token (31.5 ms) | ~32 |
 | this engine, end to end incl. CPU work | ~29-30 |
+| this engine + MTP speculative decoding (server default, 1 draft) | ~33 (code / reasoning ~35, prose ~28) |
+
+Speculative decoding uses the model's own multi-token-prediction layer (blk.40):
+it drafts the token after next from the trunk's last hidden state, and the trunk
+verifies [token, draft] in one pass whose matvecs read every weight once for both
+tokens (the recurrent GDN state is snapshotted per token, so a rejected draft is
+rolled back). Drafts are accepted by "sample and match", so the output keeps the
+trunk's distribution; greedy output is identical to plain decoding.
 
 | prompt processing (prefill) | tok/s |
 |---|---|
@@ -57,6 +65,9 @@ build\engine\Release\chat.exe MODEL-00001-of-00002.gguf NGRAM.gguf --effort low
 
 # web UI + OpenAI-compatible API on http://127.0.0.1:8090
 powershell -File scripts\start-server.ps1
+
+# server options: --port 8090 --host 127.0.0.1 --ctx 32768
+#   --mtp N   MTP drafts per verify pass (default 1; 0 = off, the MTP layer is not loaded)
 ```
 
 `/v1/chat/completions` accepts `messages`, `stream`, `max_tokens`, `temperature`,
@@ -78,6 +89,8 @@ preview), live tok/s while generating, stop, regenerate, edit-and-resend, settin
   (WMMA path: f16 tolerance; QWEN4_NO_COOPMAT=1 tests the fp32 path).
 - `test_qsa_select`: the indexer's top-k block selection vs a CPU reference.
 - `run_tokens --prefill`: last-token logits / greedy continuation vs feeding the prompt one token at a time.
+- `run_tokens --mtp N`: greedy speculative decoding, same tokens as plain decoding; prints tok/s and the
+  draft acceptance rate.
 - `reference/compare_engine.py`: engine checkpoints vs the float32 reference (~5e-4 relative).
 - `test_tokenizer`: 22 multilingual / special-token cases vs llama.cpp's tokenizer.
 - `engine/tests/test_server.py`: streaming + context reuse through the HTTP API.

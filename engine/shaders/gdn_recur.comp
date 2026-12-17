@@ -7,6 +7,8 @@
 //   decay = exp(softplus(a_h + dt_bias_h) * ssm_a_h)
 //   S *= decay;  delta = (v - k^T S) * beta;  S += k delta^T;  o = q^T S / sqrt(dk)
 // The gated rmsnorm of o follows in gdn_norm.comp (it needs all columns).
+// With snap != 0 (speculative verification) the state after each token t < T-1
+// is also written to snap[t], so the pass can be cut back to t+1 tokens.
 #extension GL_KHR_shader_subgroup_clustered : require
 #include "ops_common.glsl"
 layout(local_size_x = 128) in;   // = dk: one q/k element per thread
@@ -15,10 +17,11 @@ layout(std430, binding = 1) readonly buffer BA { float ba[]; };       // [t][2*h
 layout(std430, binding = 2) buffer S { float S_[]; };                 // [hv][dk][dv]
 layout(std430, binding = 3) readonly buffer Aux { float aux[]; };     // dt_bias, ssm_a
 layout(std430, binding = 4) writeonly buffer Out { float o[]; };      // [t][hv*dv]
+layout(std430, binding = 5) writeonly buffer Snap { float snap[]; };  // [T-1][hv][dk][dv]
 layout(push_constant) uniform Push {
     uint hk, hv, dk, dv, key_dim, dt_off, a_off;
     float eps;
-    uint T, conv_dim;
+    uint T, conv_dim, snap;
 } pc;
 
 #define COLS 32   // columns per workgroup
@@ -64,6 +67,10 @@ void main() {
         }
         acc = subgroupClusteredAdd(acc, 4);
         if (tid % 4 == 0) o[t * pc.hv * pc.dv + h * pc.dv + col] = acc * inversesqrt(float(pc.dk));
+        if (pc.snap != 0u && t + 1 < pc.T) {
+            const uint sb = t * pc.hv * pc.dk * pc.dv + sbase;
+            [[unroll]] for (uint i = 0; i < ROWS; ++i) snap[sb + i * pc.dv] = s[i];
+        }
         barrier();  // qs / ks are rewritten by the next token
     }
     [[unroll]] for (uint i = 0; i < ROWS; ++i) S_[sbase + i * pc.dv] = s[i];

@@ -35,11 +35,17 @@ struct GenerateResult {
     int prompt_fed = 0;         // of those, actually processed (the rest was reused)
     int completion_tokens = 0;
     double prompt_seconds = 0, generate_seconds = 0;
+    int drafted = 0, accepted = 0;  // speculative decoding: MTP drafts proposed / accepted
 };
 
 class Conversation {
 public:
     Conversation(Model& model, const Tokenizer& tok);
+    // Speculative decoding with the model's MTP layer: drafts per verify pass
+    // (0 = off; needs a model loaded with its MTP layer).
+    void set_draft(int n) { n_draft_ = n; }
+    // drafts below this MTP probability are not verified
+    void set_draft_min_prob(float p) { min_prob_ = p; }
 
     // Renders `messages` (+ generation prompt), brings the model to that state,
     // then generates. on_text(text, is_reasoning) streams complete UTF-8 text;
@@ -53,6 +59,8 @@ private:
     Model& model_;
     const Tokenizer& tok_;
     int32_t im_end_, end_of_text_, think_end_;
+    int n_draft_ = 1;
+    float min_prob_ = 0.0f;
     std::vector<int32_t> ctx_;  // tokens currently in the model state
     // (trimmed reasoning, trimmed content) -> exact tokens of that assistant turn
     std::map<std::pair<std::string, std::string>, std::vector<int32_t>> generated_;

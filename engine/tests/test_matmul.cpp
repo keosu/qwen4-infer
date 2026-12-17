@@ -34,7 +34,8 @@ int main(int argc, char** argv) {
 
     std::ifstream manifest(std::string(argv[2]) + "/manifest.txt");
     int fails = 0;
-    std::printf("%-8s %-30s %6s %6s %10s %10s %10s\n", "type", "tensor", "rows", "K", "plain", "grouped", "gate+up");
+    std::printf("%-8s %-30s %6s %6s %10s %10s %10s %10s\n", "type", "tensor", "rows", "K", "plain", "grouped",
+                "gate+up", "matvec x4");
     for (std::string line; std::getline(manifest, line);) {
         std::istringstream ss(line);
         std::string type, name, xf, yf;
@@ -60,6 +61,8 @@ int main(int argc, char** argv) {
         Buffer y_mm = Buffer::create(ctx, (uint64_t)T * rows * 4, MemKind::HostCached);
         Buffer y_g = Buffer::create(ctx, (uint64_t)T * n_used * rows * 4, MemKind::HostCached);
         Buffer y_gu = Buffer::create(ctx, (uint64_t)T * n_used * rows * 4, MemKind::HostCached);
+        const uint32_t n_mt = 4;  // small-batch matvec: the first 4 tokens, weights read once
+        Buffer y_mt = Buffer::create(ctx, (uint64_t)n_mt * rows * 4, MemKind::HostCached);
         // groups: offs {0, T, 2T}, then expert 0's assignments (slot 0), expert 1's (slot 1)
         Buffer groups = Buffer::create(ctx, (3 + T * n_used) * 4, MemKind::DeviceLocal);
         uint32_t* g = groups.data<uint32_t>();
@@ -79,10 +82,11 @@ int main(int argc, char** argv) {
         mv.record_matmul(ctx, rec, pool, m, T, x, 0, K, y_mm, 0, rows);
         mv.record_matmul_grouped(ctx, rec, pool, both, nullptr, groups, T, 2, n_used, x, K, false, y_g, rows);
         mv.record_matmul_grouped(ctx, rec, pool, m, &up, groups1, T * n_used, 1, n_used, x, K, false, y_gu, rows);
+        mv.record(ctx, rec, pool, m, x, 0, y_mt, 0, n_mt, K, rows);
         rec.end();
         rec.submit_and_wait(ctx);
 
-        double e_mm = 0, e_g = 0, e_gu = 0, scale = 0, scale_gu = 0;
+        double e_mm = 0, e_g = 0, e_gu = 0, e_mt = 0, scale = 0, scale_gu = 0;
         for (uint32_t i = 0; i < T; ++i)
             for (uint32_t r = 0; r < rows; ++r) {
                 const float ref = y_ref.data<float>()[i * rows + r];
@@ -90,18 +94,19 @@ int main(int argc, char** argv) {
                 scale = std::max(scale, (double)std::fabs(ref));
                 scale_gu = std::max(scale_gu, (double)std::fabs(gu));
                 e_mm = std::max(e_mm, (double)std::fabs(y_mm.data<float>()[i * rows + r] - ref));
+                if (i < n_mt) e_mt = std::max(e_mt, (double)std::fabs(y_mt.data<float>()[i * rows + r] - ref));
                 for (uint32_t sl = 0; sl < n_used; ++sl) {
                     e_g = std::max(e_g, (double)std::fabs(y_g.data<float>()[(i * n_used + sl) * rows + r] - ref));
                     e_gu = std::max(e_gu, (double)std::fabs(y_gu.data<float>()[(i * n_used + sl) * rows + r] - gu));
                 }
             }
-        e_mm /= scale, e_g /= scale, e_gu /= scale_gu;
+        e_mm /= scale, e_g /= scale, e_gu /= scale_gu, e_mt /= scale;
         const double tol = mv.coop() ? 2e-3 : 1e-4;  // cooperative matrices take f16 inputs
-        const bool ok = e_mm < tol && e_g < tol && e_gu < tol;
+        const bool ok = e_mm < tol && e_g < tol && e_gu < tol && e_mt < 1e-4;
         fails += !ok;
-        std::printf("%-8s %-30s %6u %6u %10.1e %10.1e %10.1e %s\n", type.c_str(), name.c_str(), rows, K, e_mm, e_g,
-                    e_gu, ok ? "ok" : "FAIL");
-        for (Buffer* b : {&w, &x, &y_ref, &y_mm, &y_g, &y_gu, &groups, &groups1}) b->destroy(ctx);
+        std::printf("%-8s %-30s %6u %6u %10.1e %10.1e %10.1e %10.1e %s\n", type.c_str(), name.c_str(), rows, K, e_mm,
+                    e_g, e_gu, e_mt, ok ? "ok" : "FAIL");
+        for (Buffer* b : {&w, &x, &y_ref, &y_mm, &y_g, &y_gu, &y_mt, &groups, &groups1}) b->destroy(ctx);
     }
     mv.destroy(ctx);
     pool.destroy(ctx);

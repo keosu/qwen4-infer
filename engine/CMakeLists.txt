@@ -63,6 +63,7 @@ add_library(qwen4core STATIC
   src/host/chat.cpp
   src/host/json.cpp
   src/host/conversation.cpp
+  src/host/speculative.cpp
 )
 target_include_directories(qwen4core PUBLIC src shaders)
 target_link_libraries(qwen4core PUBLIC Vulkan::Vulkan)

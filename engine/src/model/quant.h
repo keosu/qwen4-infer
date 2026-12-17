@@ -29,23 +29,27 @@ public:
     void destroy(const vkc::Context& ctx);
 
     // y[y_off .. y_off+N) = W x[x_off .. x_off+K)
+    // T > 1 (small batches, <= 8): tokens t at x_off + t*x_tok / y_off + t*y_tok,
+    // the weights are read once for all of them.
     void record(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                 const QMatrix& w, const vkc::BufferRange& x, uint32_t x_off,
-                const vkc::BufferRange& y, uint32_t y_off);
+                const vkc::BufferRange& y, uint32_t y_off, uint32_t T = 1, uint32_t x_tok = 0, uint32_t y_tok = 0);
 
     // MoE: for slot s in [0, n_slots): expert e = ids[ids_off + s];
-    //   y[y_off + s*y_stride ..] = W_e x[x_off + s*x_stride ..]   (x_stride 0 = shared x)
+    //   y[y_off + s*y_stride ..] = W_e x[x_off + (s/x_group)*x_stride ..]   (x_stride 0 = shared x)
     void record_id(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                    const QMatrix& w, const vkc::BufferRange& ids, uint32_t ids_off, uint32_t n_slots,
                    const vkc::BufferRange& x, uint32_t x_off, uint32_t x_stride,
-                   const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride);
+                   const vkc::BufferRange& y, uint32_t y_off, uint32_t y_stride, uint32_t x_group = 1);
 
     // Fused MoE gate+up: `gate` and `up` are stacked expert matrices of the same
     // type stored back to back (up.data starts right after gate.data in the same
-    // buffer). For slot s: y[s*N + r] = silu(gate_e[r] . x) * (up_e[r] . x).
+    // buffer). For slot s: y[s*N + r] = silu(gate_e[r] . x) * (up_e[r] . x), with
+    // x at (s / x_group) * x_stride (default: one shared x).
     void record_gate_up(const vkc::Context& ctx, vkc::Recorder& rec, vkc::DescriptorPool& pool,
                         const QMatrix& gate, const QMatrix& up, const vkc::BufferRange& ids,
-                        uint32_t n_slots, const vkc::BufferRange& x, const vkc::BufferRange& y);
+                        uint32_t n_slots, const vkc::BufferRange& x, const vkc::BufferRange& y,
+                        uint32_t x_stride = 0, uint32_t x_group = 1);
 
     // ---- batched (prompt prefill) --------------------------------------------
     // Y[y_off + t*y_stride ..] = W X[x_off + t*x_stride ..]  for t < T
@@ -78,7 +82,9 @@ private:
         std::vector<uint32_t> spec;
     };
     MMShape mm_shape(Variant v, uint32_t K, uint32_t N, uint32_t T) const;
-    const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, const MMShape* mm = nullptr);
+    // `nt`: tokens per dispatch of the matvec variants (spec constant NT)
+    const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, const MMShape* mm = nullptr,
+                                  uint32_t nt = 1);
     vkc::Buffer grids_;
     bool coop_ = false;
     std::map<std::tuple<gguf::Type, Variant, bool, std::vector<uint32_t>>, vkc::Pipeline> pipelines_;

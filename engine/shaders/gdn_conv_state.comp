@@ -1,18 +1,27 @@
 #version 450
 // Advances the GDN conv state after a chunk of T tokens: the new state is the
 // last 3 inputs (from the chunk, or from the old state when T < 3).
+// With snap != 0 (speculative verification) the state after each token
+// t < T-1 is also written to snap[t], so the pass can be cut back to t+1 tokens.
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer In { float qkv[]; };   // [t][in_stride]
 layout(std430, binding = 1) buffer State { float st[]; };          // [3][dim]
-layout(push_constant) uniform Push { uint dim, in_stride, T; } pc;
+layout(std430, binding = 2) writeonly buffer Snap { float snap[]; };  // [T-1][3][dim]
+layout(push_constant) uniform Push { uint dim, in_stride, T, snap; } pc;
+
+// row i (0..2) of the state after the first n tokens of the chunk
+float state_after(uint n, uint i, uint c) {
+    const int j = int(n) - 3 + int(i);
+    return j >= 0 ? qkv[uint(j) * pc.in_stride + c] : st[uint(3 + j) * pc.dim + c];
+}
 
 void main() {
     const uint c = gl_GlobalInvocationID.x;
     if (c >= pc.dim) return;
+    if (pc.snap != 0u)
+        for (uint t = 0; t + 1 < pc.T; ++t)
+            for (uint i = 0; i < 3; ++i) snap[(t * 3 + i) * pc.dim + c] = state_after(t + 1, i, c);
     float v[3];
-    for (int i = 0; i < 3; ++i) {
-        const int j = int(pc.T) - 3 + i;
-        v[i] = j >= 0 ? qkv[uint(j) * pc.in_stride + c] : st[uint(3 + j) * pc.dim + c];
-    }
+    for (uint i = 0; i < 3; ++i) v[i] = state_after(pc.T, i, c);
     for (uint i = 0; i < 3; ++i) st[i * pc.dim + c] = v[i];
 }

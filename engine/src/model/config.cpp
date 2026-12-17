@@ -9,7 +9,8 @@ Config Config::from_gguf(const gguf::File& f) {
     const std::string a = "qwen4exp.";
     Config c;
     c.n_embd = (int)f.i64(a + "embedding_length");
-    c.n_layer = (int)(f.i64(a + "block_count") - f.i64(a + "nextn_predict_layers"));
+    c.n_nextn = (int)f.i64(a + "nextn_predict_layers");
+    c.n_layer = (int)f.i64(a + "block_count") - c.n_nextn;
     c.n_vocab = (int)f.tensor("token_embd.weight").dims[1];
     c.eps = (float)f.f64(a + "attention.layer_norm_rms_epsilon");
     c.hc = (int)f.i64(a + "hyper_connection.count");

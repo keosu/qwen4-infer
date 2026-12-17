@@ -1,0 +1,36 @@
+#version 450
+// Input of the MTP layer for token t = workgroup y and hyper-connection stream
+// s = workgroup x (position pos = params[0] + t):
+//   e = embedding of the token at pos,  h = trunk hidden state (all hc streams)
+//       of position pos - 1 (ring row; zero at position 0), or with R == 0 the
+//       MTP layer's own previous output (h row t: drafting a chain)
+//   eh[t][s] = [ rmsnorm(e) * enorm ; (rmsnorm(h) * hnorm)[stream s] ]
+// (one RMS over the whole hc*n hidden state); eh_proj then maps each 2n row to n.
+#include "ops_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer E { float e[]; };      // [T][n]
+layout(std430, binding = 1) readonly buffer H { float h[]; };      // ring [R][hc*n] or [T][hc*n]
+layout(std430, binding = 2) readonly buffer Aux { float aux[]; };
+layout(std430, binding = 3) writeonly buffer EH { float eh[]; };   // [T][hc][2n]
+layout(std430, binding = 4) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push { uint n, hc, enorm_off, hnorm_off, R; float eps; } pc;
+
+void main() {
+    const uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint pos = params[0] + t, hcn = pc.hc * pc.n;
+    const bool has_h = pc.R == 0u || pos > 0u;
+    const uint hb = pc.R == 0u ? t * hcn : ((pos + pc.R - 1u) % pc.R) * hcn;
+
+    float ee = 0.0, hh = 0.0;
+    for (uint i = tid; i < pc.n; i += 256) ee += e[t * pc.n + i] * e[t * pc.n + i];
+    if (has_h)
+        for (uint i = tid; i < hcn; i += 256) hh += h[hb + i] * h[hb + i];
+    const float es = inversesqrt(wg_sum(ee) / float(pc.n) + pc.eps);
+    const float hs = inversesqrt(wg_sum(hh) / float(hcn) + pc.eps);
+
+    const uint ob = (t * pc.hc + s) * 2 * pc.n;
+    for (uint i = tid; i < pc.n; i += 256) {
+        eh[ob + i] = e[t * pc.n + i] * es * aux[pc.enorm_off + i];
+        eh[ob + pc.n + i] = has_h ? h[hb + s * pc.n + i] * hs * aux[pc.hnorm_off + s * pc.n + i] : 0.0;
+    }
+}

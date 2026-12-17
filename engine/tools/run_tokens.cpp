@@ -7,6 +7,9 @@
 // Usage: run_tokens MODEL.gguf NGRAM.gguf --tokens 760,6511,314 [--gen 8] [--dump out.bin] [--profile]
 //        [--ctx N] [--text-file prompt.txt] [--prefill]
 // --prefill feeds the prompt with Model::prefill (batched) instead of step().
+// --mtp N generates greedily with speculative decoding (N MTP drafts per round)
+// and reports tok/s and the draft acceptance rate.
+#include "host/speculative.h"
 #include "host/tokenizer.h"
 #include "model/qwen4.h"
 
@@ -30,6 +33,7 @@ int main(int argc, char** argv) {
     std::string dump;
     bool profile = false, prefill = false;
     size_t max_tokens = 0;  // truncate the prompt
+    int mtp = -1;           // speculative decoding with N drafts (-1: off)
     uint32_t ctx = 32768;
     std::string text_file;
     for (int i = 3; i < argc; ++i) {
@@ -45,6 +49,8 @@ int main(int argc, char** argv) {
             text_file = argv[++i];
         } else if (a == "--max-tokens" && i + 1 < argc) {
             max_tokens = std::stoul(argv[++i]);
+        } else if (a == "--mtp" && i + 1 < argc) {
+            mtp = std::stoi(argv[++i]);
         } else if (a == "--prefill") {
             prefill = true;
         } else if (a == "--profile") {
@@ -63,8 +69,34 @@ int main(int argc, char** argv) {
         std::printf("%s: %zu tokens\n", text_file.c_str(), tokens.size());
     }
     if (max_tokens && tokens.size() > max_tokens) tokens.resize(max_tokens);
-    qwen4::Model model(argv[1], argv[2], ctx, !dump.empty(), profile);
+    qwen4::Model model(argv[1], argv[2], ctx, !dump.empty(), profile, mtp >= 0);
     const int n_vocab = model.config().n_vocab;
+
+    if (mtp >= 0) {  // greedy speculative decoding
+        const float* logits = model.prefill(tokens);
+        qwen4::Speculator spec(model);
+        std::vector<int32_t> out{qwen4::argmax(logits, n_vocab)};
+        const auto t0 = std::chrono::steady_clock::now();
+        while ((int)out.size() < gen) {
+            const qwen4::SpecRound r = spec.round(
+                out.back(), mtp, [&](const float* l) { return qwen4::argmax(l, n_vocab); },
+                [](int32_t) { return false; });
+            model.keep(1 + r.accepted);
+            out.insert(out.end(), r.fed.begin() + 1, r.fed.begin() + 1 + r.accepted);
+            out.push_back(r.next);
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        out.resize(gen);
+        std::printf("generated:");
+        for (int32_t t : out) std::printf(" %d", t);
+        std::printf("\nmtp %d: %d tokens in %.2f s = %.1f tok/s | %lld rounds, acceptance %.0f%% (%lld/%lld drafts)\n",
+                    mtp, gen, s, (gen - 1) / s, (long long)spec.rounds, 100 * spec.acceptance(),
+                    (long long)spec.accepted, (long long)spec.drafted);
+        std::printf("per round: draft %.1f ms, verify %.1f ms, sample %.2f ms\n", spec.draft_ms / spec.rounds,
+                    spec.verify_ms / spec.rounds, spec.sample_ms / spec.rounds);
+        model.print_profile();
+        return 0;
+    }
     std::ofstream dbin, didx;
     if (!dump.empty()) {
         dbin.open(dump, std::ios::binary);

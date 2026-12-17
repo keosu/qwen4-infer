@@ -13,6 +13,7 @@ struct Config {
     // trunk
     int n_embd = 0;          // 2048
     int n_layer = 0;         // 40 (the MTP layer blk.40 is excluded)
+    int n_nextn = 0;         // MTP layers after the trunk (blk.40): 1
     int n_vocab = 0;         // 248320
     float eps = 1e-6f;
     int hc = 0;              // hyper-connection streams (4)

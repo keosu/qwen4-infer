@@ -1,0 +1,14 @@
+#version 450
+// Stores the pass's T rows (e.g. the trunk's last hidden state, read by the MTP
+// layer) in a ring indexed by position:  ring[(pos0 + t) % R] = src[t].
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Src { float src[]; };   // [T][row]
+layout(std430, binding = 1) writeonly buffer Ring { float ring[]; }; // [R][row]
+layout(std430, binding = 2) readonly buffer Params { uint params[]; };
+layout(push_constant) uniform Push { uint row, R; } pc;
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (c >= pc.row) return;
+    ring[((params[0] + t) % pc.R) * pc.row + c] = src[t * pc.row + c];
+}

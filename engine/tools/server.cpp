@@ -10,7 +10,9 @@
 // requests when the new conversation extends the previous one (host/conversation.h).
 // A streaming request whose client disconnects stops generating.
 //
-// Usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 32768]
+// Usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 32768] [--mtp 1]
+//   --mtp N: speculative decoding with N drafts of the model's MTP layer per
+//            verify pass (0: off, the MTP layer is then not loaded)
 #include "host/conversation.h"
 #include "host/json.h"
 #include "web_ui_data.h"  // generated from engine/web/index.html (cmake/embed.cmake)
@@ -156,10 +158,12 @@ struct Server {
                       ",\"timings\":{\"prompt_n\":%d,\"prompt_per_second\":%.2f,\"predicted_n\":%d,\"predicted_per_second\":%.2f}",
                       r.prompt_fed, r.prompt_fed / std::max(r.prompt_seconds, 1e-9), r.completion_tokens,
                       r.completion_tokens / std::max(r.generate_seconds, 1e-9));
-        std::printf("[%s] prompt %d (fed %d, %.1f tok/s), generated %d (%.1f tok/s), %s\n", id.c_str(),
+        std::printf("[%s] prompt %d (fed %d, %.1f tok/s), generated %d (%.1f tok/s), %s", id.c_str(),
                     r.prompt_tokens, r.prompt_fed, r.prompt_fed / std::max(r.prompt_seconds, 1e-9),
                     r.completion_tokens, r.completion_tokens / std::max(r.generate_seconds, 1e-9),
                     r.finish_reason.c_str());
+        if (r.drafted) std::printf(", MTP drafts accepted %d/%d (%.0f%%)", r.accepted, r.drafted, 100.0 * r.accepted / r.drafted);
+        std::printf("\n");
         if (stream) {
             send_all(s, chunk("", r.finish_reason, usage + timings));
             send_all(s, "data: [DONE]\n\n");
@@ -197,23 +201,28 @@ struct Server {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::printf("usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 32768]\n");
+        std::printf("usage: server MODEL.gguf NGRAM.gguf [--port 8090] [--host 127.0.0.1] [--ctx 32768] [--mtp 1]\n");
         return 2;
     }
     int port = 8090;
     std::string host = "127.0.0.1";
     uint32_t ctx = 32768;
+    int mtp = 1;
     for (int i = 3; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--port") port = std::stoi(argv[i + 1]);
         else if (a == "--host") host = argv[i + 1];
         else if (a == "--ctx") ctx = (uint32_t)std::stoul(argv[i + 1]);
+        else if (a == "--mtp") mtp = std::stoi(argv[i + 1]);
     }
     try {
-        Model model(argv[1], argv[2], ctx);
+        Model model(argv[1], argv[2], ctx, false, false, mtp > 0);
         gguf::File vocab_file({argv[1]});
         Tokenizer tok(vocab_file);
         Server server{model, tok, Conversation(model, tok)};
+        server.conv.set_draft(model.has_mtp() ? mtp : 0);
+        if (const char* e = std::getenv("QWEN4_MTP_MIN_PROB")) server.conv.set_draft_min_prob((float)std::atof(e));
+        if (model.has_mtp()) std::printf("speculative decoding: %d MTP draft(s) per step\n", mtp);
 
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -231,6 +240,10 @@ int main(int argc, char** argv) {
         for (;;) {
             SOCKET s = accept(ls, nullptr, nullptr);
             if (s == INVALID_SOCKET) continue;
+            // streamed tokens are small writes, sometimes back to back (speculative
+            // decoding): without TCP_NODELAY, Nagle + delayed ACKs stall them ~200 ms
+            const BOOL nodelay = TRUE;
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof nodelay);
             server.handle(s);
             shutdown(s, SD_SEND);
             closesocket(s);

@@ -1,5 +1,7 @@
 #include "host/conversation.h"
 
+#include "host/speculative.h"
+
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
@@ -112,35 +114,77 @@ GenerateResult Conversation::generate(const std::vector<Message>& messages, cons
     // the assistant turn's exact tokens, from the generation prompt on
     const size_t turn_start = prompt.size() - tok_.encode(effort == "off" ? "<|im_start|>assistant\n<think></think>"
                                                                            : "<|im_start|>assistant\n<think>").size();
+    // Emits one sampled token: a stop token ends the turn, </think> switches from
+    // reasoning to the answer, text goes out in complete UTF-8 pieces. Returns
+    // false when the generation ends with this token (stop, cancelled, length).
     bool reasoning = effort != "off";
     std::string pending;
-    const double t1 = now_s();
-    r.finish_reason = "length";
     bool cancelled = false;
-    while (r.completion_tokens < max_tokens && !cancelled) {
-        const int32_t id = sampler.sample(logits, (int)tok_.vocab_size());
+    r.finish_reason = "length";
+    auto emit = [&](int32_t id) {
         ++r.completion_tokens;
-        const bool stop = id == im_end_ || id == end_of_text_;
-        if (!stop) {
-            if (id == think_end_) {
-                reasoning = false;
-            } else {
-                pending += tok_.piece(id);
-                const size_t n = complete_utf8_prefix(pending);
-                if (n) {
-                    const std::string text = pending.substr(0, n);
-                    (reasoning ? r.reasoning : r.content) += text;
-                    cancelled = !on_text(text, reasoning);
-                    pending.erase(0, n);
-                }
+        if (id == im_end_ || id == end_of_text_) {
+            r.finish_reason = "stop";
+            return false;
+        }
+        if (id == think_end_) {
+            reasoning = false;
+        } else {
+            pending += tok_.piece(id);
+            const size_t n = complete_utf8_prefix(pending);
+            if (n) {
+                const std::string text = pending.substr(0, n);
+                (reasoning ? r.reasoning : r.content) += text;
+                cancelled = !on_text(text, reasoning);
+                pending.erase(0, n);
             }
         }
-        if (model_.n_past() + 2 >= model_.max_ctx()) break;  // keep room for <|im_end|>\n
-        logits = model_.step(stop ? im_end_ : id);
-        ctx_.push_back(stop ? im_end_ : id);
-        if (stop) {
-            r.finish_reason = "stop";
-            break;
+        return !cancelled && r.completion_tokens < max_tokens;
+    };
+    auto feed = [&](int32_t id) {  // a stop token goes into the context as <|im_end|>
+        const int32_t t = id == end_of_text_ ? im_end_ : id;
+        const float* l = model_.step(t);
+        ctx_.push_back(t);
+        return l;
+    };
+    // positions left for generated tokens (room is kept for <|im_end|>\n)
+    auto room = [&] { return (int)model_.max_ctx() - (int)model_.n_past() - 2; };
+    const int V = (int)tok_.vocab_size();
+
+    const double t1 = now_s();
+    if (model_.has_mtp() && n_draft_ > 0) {
+        // speculative decoding: the MTP layer drafts, the trunk verifies
+        // [next, drafts] in one pass; every emitted token is also fed
+        Speculator spec(model_, min_prob_);
+        int32_t next = sampler.sample(logits, V);
+        for (;;) {
+            const bool go = emit(next);
+            if (room() < 1) break;
+            if (!go) {
+                feed(next);
+                break;
+            }
+            const int n_draft = std::max(0, std::min({n_draft_, max_tokens - r.completion_tokens, room() - 1}));
+            const SpecRound sr = spec.round(
+                next, n_draft, [&](const float* l) { return sampler.sample(l, V); },
+                [&](int32_t t) { return t == im_end_ || t == end_of_text_; });
+            uint32_t kept = 1;  // `next`, then the accepted drafts while they may be emitted
+            bool more = true;
+            for (int i = 1; i <= sr.accepted && more; ++i, ++kept) more = emit(sr.fed[i]);
+            model_.keep(kept);
+            ctx_.insert(ctx_.end(), sr.fed.begin(), sr.fed.begin() + kept);
+            if (!more) break;
+            next = sr.next;
+        }
+        r.drafted = (int)spec.drafted;
+        r.accepted = (int)spec.accepted;
+    } else {
+        for (;;) {
+            const int32_t id = sampler.sample(logits, V);
+            const bool go = emit(id);
+            if (room() < 1) break;
+            logits = feed(id);
+            if (!go) break;
         }
     }
     if (cancelled) r.finish_reason = "cancelled";

@@ -43,6 +43,8 @@ layout(push_constant) uniform Push {
     uint x_stride;       // MUL_MAT_ID: floats between the x of consecutive slots (0 = shared x)
     uint y_stride;       // MUL_MAT_ID: floats between the y of consecutive slots
     uint up_offset;      // GATE_UP: bytes from the gate matrices to the up matrices
+    uint x_group;        // MUL_MAT_ID: slots sharing one x row (x row = slot / x_group)
+    uint x_tok, y_tok;   // NT > 1: floats between the x / y of consecutive tokens
 } pc;
 #endif
 
