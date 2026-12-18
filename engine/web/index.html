@@ -17,10 +17,11 @@
 <style>
 :root{--bg:#fff;--bg2:#f7f7f8;--side:#f4f4f5;--text:#18181b;--muted:#71717a;--faint:#a1a1aa;--border:#e4e4e7;
  --accent:#2563eb;--accent-fg:#fff;--user:#eef2ff;--hover:#e9e9ec;--active:#e2e2e6;--code-bg:#18181b;--code-fg:#e4e4e7;
- --code-head:#27272a;--danger:#dc2626;--shadow:0 1px 3px rgba(0,0,0,.08);--sb:rgba(0,0,0,.22);--sb-hover:rgba(0,0,0,.4)}
+ --code-head:#27272a;--danger:#dc2626;--shadow:0 1px 3px rgba(0,0,0,.08);--sb:rgba(0,0,0,.22);--sb-hover:rgba(0,0,0,.4);
+ --pv-border:#c4c4cc}
 [data-theme=dark]{--bg:#1c1c1f;--bg2:#232327;--side:#151517;--text:#e4e4e7;--muted:#a1a1aa;--faint:#71717a;--border:#2f2f34;
  --accent:#3b82f6;--user:#262a36;--hover:#26262a;--active:#2e2e33;--code-bg:#0f0f11;--code-head:#1d1d20;--shadow:none;
- --sb:rgba(255,255,255,.2);--sb-hover:rgba(255,255,255,.38)}
+ --sb:rgba(255,255,255,.2);--sb-hover:rgba(255,255,255,.38);--pv-border:#52525b}
 *{box-sizing:border-box}
 
 /* scrollbars: thin, transparent track, thumb in the theme's colour, hidden
@@ -151,10 +152,12 @@ details.think[open] summary::before{content:"▾ ";}
 #send.stop{background:var(--text);color:var(--bg);font-size:13px}
 
 /* preview dialog */
-#pv{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:20}
+#pv{position:fixed;inset:0;background:rgba(0,0,0,.35);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+ display:flex;align-items:center;justify-content:center;z-index:20}
 #pv[hidden]{display:none}
-.pv-box{width:92vw;height:88vh;background:var(--bg);border-radius:12px;display:flex;flex-direction:column;overflow:hidden}
-.pv-head{display:flex;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);font-size:13px}
+.pv-box{width:92vw;height:88vh;background:var(--bg);border:1px solid var(--pv-border);border-radius:12px;
+ box-shadow:0 24px 64px rgba(0,0,0,.4),0 2px 8px rgba(0,0,0,.2);display:flex;flex-direction:column;overflow:hidden}
+.pv-head{display:flex;gap:8px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--pv-border);font-size:13px}
 .pv-head span{flex:1;color:var(--muted)}
 #pv-frame{flex:1;border:0;width:100%;background:#fff}
 
@@ -721,10 +724,87 @@ $('shade').onclick = () => document.body.classList.remove('side-open');
 $('effort').onchange = (e) => { S.settings.effort = e.target.value; save(); };
 
 let pvSrc = '';
-function openPreview(src) { pvSrc = src; $('pv-frame').srcdoc = src; $('pv').hidden = false; }
+// The previewed page is a separate document; a small style + script added to
+// its <head> gives it the same kind of scrollbars (neutral grey: the page may be
+// light or dark). Download keeps the original source.
+//  - scrollable elements inside the page: thin bars shown while scrolling or
+//    with the pointer near them, like this page (.qw-sb);
+//  - the page's own scrollbar: Chromium hardly repaints a styled viewport bar
+//    and its transparent track would show the frame behind, so it is hidden and
+//    replaced by a fading overlay thumb (#qw-thumb), draggable.
+const PREVIEW_CSS =
+  'html{scrollbar-width:none}' +
+  '::-webkit-scrollbar{width:8px;height:8px}' +
+  '::-webkit-scrollbar-button{display:none;width:0;height:0}' +
+  '::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}' +
+  '::-webkit-scrollbar-thumb{background:transparent;border-radius:4px}' +
+  '.qw-sb::-webkit-scrollbar-thumb{background:rgba(128,128,128,.55)}' +
+  '.qw-sb::-webkit-scrollbar-thumb:hover{background:rgba(128,128,128,.8)}' +
+  '@supports not selector(::-webkit-scrollbar){*{scrollbar-width:thin;scrollbar-color:transparent transparent}' +
+  'html{scrollbar-width:none}.qw-sb{scrollbar-color:rgba(128,128,128,.55) transparent}}' +
+  '#qw-thumb{position:fixed;right:2px;top:0;width:6px;border-radius:3px;background:rgba(128,128,128,.55);' +
+  'opacity:0;transition:opacity .2s,width .1s;z-index:2147483647}' +
+  '#qw-thumb.on{opacity:1}#qw-thumb:hover{width:8px;background:rgba(128,128,128,.8)}';
+// Runs inside the previewed page (serialized into it with toString()).
+function previewScrollbars() {
+  var de = document.documentElement, timers = new WeakMap();
+  function flash(e, ms) {  // an element's own scrollbar
+    e.classList.add('qw-sb');
+    clearTimeout(timers.get(e));
+    timers.set(e, setTimeout(function () { e.classList.remove('qw-sb'); }, ms));
+  }
+  var thumb = document.createElement('div'), hideTimer = 0, drag = null;
+  thumb.id = 'qw-thumb';
+  function place() {  // false: the page does not scroll
+    var h = innerHeight, H = de.scrollHeight;
+    if (H <= h + 1) { thumb.style.display = 'none'; return false; }
+    var t = Math.max(24, h * h / H);
+    thumb.style.display = '';
+    thumb.style.height = t + 'px';
+    thumb.style.top = (scrollY / (H - h)) * (h - t) + 'px';
+    return true;
+  }
+  function showThumb(ms) {
+    if (!thumb.isConnected) de.appendChild(thumb);  // (re)attach: pages may rewrite their body
+    if (!place()) return;
+    thumb.classList.add('on');
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(function () { if (!drag) thumb.classList.remove('on'); }, ms);
+  }
+  document.addEventListener('scroll', function (ev) {
+    if (ev.target === document) showThumb(900);
+    else if (ev.target.classList) flash(ev.target, 900);
+  }, true);
+  addEventListener('resize', function () { place(); });
+  document.addEventListener('mousemove', function (ev) {
+    if (drag) {
+      var h = innerHeight;
+      scrollTo(scrollX, drag.s + (ev.clientY - drag.y) * (de.scrollHeight - h) / (h - thumb.offsetHeight));
+      return;
+    }
+    if (innerWidth - ev.clientX < 16) showThumb(1200);
+    for (var e = ev.target; e && e.nodeType === 1 && e !== de && e !== document.body; e = e.parentElement) {
+      var vy = e.scrollHeight > e.clientHeight + 1, vx = e.scrollWidth > e.clientWidth + 1;
+      if (!vy && !vx) continue;
+      var r = e.getBoundingClientRect();
+      if ((vy && r.right - ev.clientX < 16) || (vx && r.bottom - ev.clientY < 16)) flash(e, 1200);
+    }
+  }, {passive: true});
+  thumb.addEventListener('mousedown', function (ev) { drag = {y: ev.clientY, s: scrollY}; ev.preventDefault(); });
+  document.addEventListener('mouseup', function () { if (drag) { drag = null; showThumb(900); } });
+}
+const PREVIEW_CHROME = '<style>' + PREVIEW_CSS + '</style><script>(' + previewScrollbars.toString() + ')();<' + '/script>';
+function withPreviewChrome(src) {
+  // after <head> (or <html>, or the doctype), so the page keeps its rendering mode
+  const m = src.match(/<head(\s[^>]*)?>/i) || src.match(/<html(\s[^>]*)?>/i) || src.match(/<!doctype[^>]*>/i);
+  if (!m) return PREVIEW_CHROME + src;
+  const i = m.index + m[0].length;
+  return src.slice(0, i) + PREVIEW_CHROME + src.slice(i);
+}
+function openPreview(src) { pvSrc = src; $('pv-frame').srcdoc = withPreviewChrome(src); $('pv').hidden = false; }
 function closePreview() { $('pv').hidden = true; $('pv-frame').srcdoc = ''; }
 $('pv-close').onclick = closePreview;
-$('pv-reload').onclick = () => { $('pv-frame').srcdoc = ''; setTimeout(() => { $('pv-frame').srcdoc = pvSrc; }, 0); };
+$('pv-reload').onclick = () => { $('pv-frame').srcdoc = ''; setTimeout(() => { $('pv-frame').srcdoc = withPreviewChrome(pvSrc); }, 0); };
 $('pv-download').onclick = () => {
   const a = el('a'); a.href = URL.createObjectURL(new Blob([pvSrc], {type: 'text/html'}));
   a.download = 'preview.html'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
