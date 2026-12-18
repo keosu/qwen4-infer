@@ -17,10 +17,27 @@
 <style>
 :root{--bg:#fff;--bg2:#f7f7f8;--side:#f4f4f5;--text:#18181b;--muted:#71717a;--faint:#a1a1aa;--border:#e4e4e7;
  --accent:#2563eb;--accent-fg:#fff;--user:#eef2ff;--hover:#e9e9ec;--active:#e2e2e6;--code-bg:#18181b;--code-fg:#e4e4e7;
- --code-head:#27272a;--danger:#dc2626;--shadow:0 1px 3px rgba(0,0,0,.08)}
+ --code-head:#27272a;--danger:#dc2626;--shadow:0 1px 3px rgba(0,0,0,.08);--sb:rgba(0,0,0,.22);--sb-hover:rgba(0,0,0,.4)}
 [data-theme=dark]{--bg:#1c1c1f;--bg2:#232327;--side:#151517;--text:#e4e4e7;--muted:#a1a1aa;--faint:#71717a;--border:#2f2f34;
- --accent:#3b82f6;--user:#262a36;--hover:#26262a;--active:#2e2e33;--code-bg:#0f0f11;--code-head:#1d1d20;--shadow:none}
+ --accent:#3b82f6;--user:#262a36;--hover:#26262a;--active:#2e2e33;--code-bg:#0f0f11;--code-head:#1d1d20;--shadow:none;
+ --sb:rgba(255,255,255,.2);--sb-hover:rgba(255,255,255,.38)}
 *{box-sizing:border-box}
+
+/* scrollbars: thin, transparent track, thumb in the theme's colour, hidden
+   until the element scrolls or the pointer comes near its edge (.sb-show, set
+   by the script). Code blocks are dark in both themes: light thumb there. */
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-button{display:none;width:0;height:0}
+::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
+::-webkit-scrollbar-thumb{background:transparent;border-radius:4px}
+.sb-show::-webkit-scrollbar-thumb{background:var(--sb)}
+.sb-show::-webkit-scrollbar-thumb:hover{background:var(--sb-hover)}
+.code pre.sb-show::-webkit-scrollbar-thumb{background:rgba(255,255,255,.25)}
+@supports not selector(::-webkit-scrollbar) {  /* Firefox: the standard properties */
+ *{scrollbar-width:thin;scrollbar-color:transparent transparent}
+ .sb-show{scrollbar-color:var(--sb) transparent}
+ .code pre.sb-show{scrollbar-color:rgba(255,255,255,.25) transparent}
+}
 html,body{height:100%;margin:0}
 body{display:flex;font:15px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
 button,select,input,textarea{font:inherit;color:inherit}
@@ -547,6 +564,26 @@ function statsHtml(m, live) {
   if (m.stopped) parts.push('已停止');
   return parts.join(' ｜ ');
 }
+
+// Auto-hiding scrollbars: an element shows its scrollbar (.sb-show) while it
+// scrolls and while the pointer is near its scrollbar edge, then hides it again.
+const sbTimers = new WeakMap();
+function showScrollbar(e, ms) {
+  e.classList.add('sb-show');
+  clearTimeout(sbTimers.get(e));
+  sbTimers.set(e, setTimeout(() => e.classList.remove('sb-show'), ms));
+}
+document.addEventListener('scroll', (ev) => {
+  if (ev.target instanceof Element) showScrollbar(ev.target, 900);
+}, true);  // scroll events do not bubble: capture them
+document.addEventListener('mousemove', (ev) => {
+  for (let e = ev.target; e instanceof Element && e !== document.body; e = e.parentElement) {
+    const vy = e.scrollHeight > e.clientHeight + 1, vx = e.scrollWidth > e.clientWidth + 1;
+    if (!vy && !vx) continue;
+    const r = e.getBoundingClientRect();
+    if ((vy && r.right - ev.clientX < 16) || (vx && r.bottom - ev.clientY < 16)) showScrollbar(e, 1200);
+  }
+}, {passive: true});
 
 let stickBottom = true;
 $('scroll').addEventListener('scroll', () => {
