@@ -43,16 +43,20 @@ scripts/             start-server.ps1
 
 ## Build
 
-Visual Studio 2022, CMake, Vulkan SDK (glslc). In Git Bash:
+Visual Studio 2022, Vulkan SDK (`VULKAN_SDK` is set machine-wide), xmake or CMake.
+Two equivalent builds; keep them in sync when adding files, shader variants or targets
+(`xmake.lua` / `engine/CMakeLists.txt`).
 
 ```
-export VULKAN_SDK='C:\VulkanSDK\1.4.363.0'
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64     # once / after CMakeLists changes
-cmake --build build --config Release
+xmake f -m release && xmake          # -> build-xmake/windows/x64/release/*.exe, build-xmake/shaders/
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 && cmake --build build --config Release
+                                     # -> build/engine/Release/*.exe, build/shaders/
 ```
 
-- Shaders compile to `build/shaders/*.spv` (loaded at runtime); `web/index.html` is
-  regenerated into `build/generated/web_ui_data.h`.
+- xmake picks MSVC (`windows` platform) also from Git Bash (set in xmake.lua).
+- Shaders compile to `<builddir>/shaders/*.spv` (loaded at run time from `QWEN4_SHADER_DIR`);
+  `web/index.html` is embedded through `<builddir>/generated/web_ui_data.h`.
+- `scripts/start-server.ps1` runs whichever `server.exe` was built last.
 - **Stop the server before building or running anything that loads the model**
   (`taskkill //IM server.exe //F`): it locks `server.exe`, and every process that
   loads the model takes ~14 GB of GPU memory — two at once do not fit.
@@ -60,6 +64,7 @@ cmake --build build --config Release
 ## Run
 
 ```
+# (binaries: build-xmake/windows/x64/release/ with xmake, build/engine/Release/ with CMake)
 M=D:/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
 N=D:/models/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf
 build/engine/Release/run_tokens.exe $M $N --tokens 760,6511,314,9338,369 --gen 16 [--prefill] [--mtp 1] [--profile]

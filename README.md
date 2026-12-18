@@ -45,17 +45,40 @@ engine/
   web/         index.html: the chat UI (embedded into server.exe at build time, cmake/embed.cmake)
   tests/       test_matvec, test_matmul, test_qsa_select, test_tokenizer, test_server.py
   tools/       chat, server, run_tokens (--prefill/--profile/--dump), bench_matvec, bench_bandwidth
-scripts/     start-server.ps1
+  cmake/       embed.cmake (web UI -> byte array)
+scripts/     start-server.ps1 (runs the most recently built server.exe)
+xmake.lua, CMakeLists.txt   the two (equivalent) builds
 ```
 
 ## Build
 
-Needs Visual Studio 2022, CMake and the Vulkan SDK (glslc).
+Needs Visual Studio 2022 and the Vulkan SDK (headers, loader, glslc; found through
+`VULKAN_SDK`), plus either xmake or CMake. Both builds are equivalent.
 
 ```
+# xmake (outputs in build-xmake/: executables in build-xmake/windows/x64/release/)
+xmake f -m release
+xmake
+
+# CMake (outputs in build/: executables in build/engine/Release/)
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ```
+
+What a build does:
+
+1. Compiles every `engine/shaders/*.comp` with glslc into `<builddir>/shaders/*.spv`;
+   each `matvec_<type>.comp` (one per weight format) also into 8 variants through
+   defines (MoE expert ids, fused gate+up, batched matmul, cooperative-matrix matmul):
+   ~140 SPIR-V files. The engine loads them at run time from the directory compiled
+   in as `QWEN4_SHADER_DIR` (an environment variable of that name overrides it).
+2. Builds the static library `qwen4core` (`engine/src/**`).
+3. Embeds `engine/web/index.html` as a byte array (`<builddir>/generated/web_ui_data.h`)
+   into `server.exe`.
+4. Links the tools (`server`, `chat`, `run_tokens`, ...) and tests against `qwen4core`.
+
+`engine/src/model/iq_tables.h` and `engine/src/host/unicode_tables.h` are generated
+once by `engine/tools/gen_*.py` and checked in.
 
 ## Use
 
