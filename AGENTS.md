@@ -33,12 +33,14 @@ engine/src/model/    config, weights (repack + arenas), quant.{h,cpp} (Matvec: m
 engine/src/host/     tokenizer, sampler, chat session (CLI), conversation (server, prefix reuse),
                      speculative (MTP drafting), json, row_reader (overlapped file reads)
 engine/shaders/      matvec_<type>.comp (one per weight format: dot32 + dequant32) compiled into
-                     variants by CMake defines (_id, _gu, _mm*, _mmc* = coopmat); op kernels
+                     variants by CMake defines (_id, _gu, _mm*, _mmc* = coopmat, _mmd* = MoE
+                     matmul decoding into the coopmats: IQ3_S/IQ3_XXS, dequant16); op kernels
 engine/web/          index.html: the chat UI, embedded into server.exe (cmake/embed.cmake)
 engine/tests/        test_matvec, test_matmul, test_qsa_select, test_tokenizer, test_server.py
-engine/tools/        server, chat, run_tokens, inspect_model, bench_matvec, bench_bandwidth
+engine/tools/        server, chat, run_tokens, inspect_model, bench_matvec, bench_matmul, bench_bandwidth
 reference/           Python reference model + golden-data generators / comparison scripts
 scripts/             start-server.ps1
+experiments/hip/     HIP experiments, not built (why the engine stays on Vulkan: README.md there)
 ```
 
 ## Build
@@ -83,7 +85,7 @@ Run what your change touches; all of these must pass / match:
 
 | change | check |
 |---|---|
-| any kernel / quant / Matvec | `test_matvec.exe $M reference/golden/matvec` and `test_matmul.exe $M reference/golden/matvec` (also with `QWEN4_NO_COOPMAT=1`) |
+| any kernel / quant / Matvec | `test_matvec.exe $M reference/golden/matvec` and `test_matmul.exe $M reference/golden/matvec` (also with `QWEN4_NO_COOPMAT=1`, and `QWEN4_NO_DIRECT=1` for MoE matmul changes); speed: `bench_matvec`, `bench_matmul` |
 | QSA selection | `test_qsa_select.exe` |
 | decoder (qwen4.cpp, op shaders) | decode regression below; prefill vs step; `--mtp 1` greedy output identical |
 | tokenizer | `test_tokenizer.exe $M reference/golden/tokenizer_cases.txt` |
@@ -107,7 +109,8 @@ Run what your change touches; all of these must pass / match:
 | decode, short context, GPU time / token | ~31.5-32.5 ms (~29-30 tok/s end to end) |
 | decode at 7.5K context | ~42 ms / token (~24 tok/s); QSA attention ~6 ms of it |
 | MTP speculative (server default, 1 draft) | ~33 tok/s mixed, ~35 code / reasoning |
-| prefill (WMMA, chunks of 1024) | ~410-435 tok/s on a 3.7K prompt |
+| prefill (WMMA, chunks of 1024) | ~415-440 tok/s on a 3.7K-4K prompt (`QWEN4_NO_DIRECT=1`: ~390-415) |
+| MoE matmul, IQ3_S, 1024 tokens (`bench_matmul`) | gate+up 7.8 ms, down 5.1 ms per layer |
 | device-local memory used (32K ctx, MTP on) | ~13.9 / 15.2 GiB budget |
 
 `--profile` prints per-stage GPU time and weight bandwidth (decode / last prefill chunk).
@@ -133,6 +136,11 @@ achievable); prefill matmuls are compute bound.
   cancelled turns by prefix (`cancelled_`).
 - Hardware limits that shaped kernels: 32 KB shared memory, wave64 pipelines
   (`subgroup_size` 64), coopmat only 16x16x16 with f16 A/B.
+- With subgroup size 32 the driver lays out coopmat elements like the RDNA3 WMMA
+  registers (B: lane l = column l%16, rows 0..15; C: column l%16, rows 2i + l/16;
+  lanes 16-31 repeat A/B). `matmul_direct.glsl` writes decoded weights straight into
+  B elements; `Matvec::init` checks the layout once (`coop_layout.comp`) and falls
+  back to `matmul_coop.glsl` if it ever differs.
 
 ## Gotchas
 
@@ -160,6 +168,13 @@ achievable); prefill matmuls are compute bound.
 
 ## Ideas not done yet
 
+- HIP was evaluated (`experiments/hip/README.md`): no decode gain (same memory
+  bandwidth, costlier launches); prefill MoE ~1.7x, now mostly recovered in Vulkan by
+  `matmul_direct.glsl`. Vulkan+HIP in one process fails here: memory shared with HIP
+  is counted twice against the GPU budget. Don't retry unless a driver changes that.
+- `matmul_direct.glsl` for more formats (IQ2_XXS/IQ2_XS fit in shared memory; IQ2_S,
+  IQ1_M codebooks are too big as f16) and for the dense prefill matmuls; its down
+  projection re-reads the activations once per 128-row tile (HIP's version: 3.9 vs 5.1 ms).
 - Long-context attention: split QSA attention over many workgroups (flash-decoding);
   decode currently runs 2 workgroups per layer (~6 ms/token at >2K context).
 - MTP: the draft's LM head is ~4.3 ms of a ~7.5 ms draft; verify reads a second token's

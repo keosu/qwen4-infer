@@ -22,15 +22,33 @@ trunk's distribution; greedy output is identical to plain decoding.
 |---|---|
 | this engine, one token at a time (before batching) | ~28 |
 | this engine, batched, fp32 tiled GEMM (QWEN4_NO_COOPMAT=1) | ~250 |
-| this engine, batched, cooperative matrices (WMMA, default) | ~410-435 |
+| this engine, batched, cooperative matrices (WMMA), weights via shared memory (QWEN4_NO_DIRECT=1) | ~390-415 |
+| this engine, batched, WMMA, MoE weights decoded straight into the matrices (default) | ~415-440 |
+
+(3.7K / 4K-token prompts, the last two rows measured back to back.)
 
 Prefill runs the same layer code with batched kernels, in chunks of up to 1024
 tokens: per weight format a GEMM that decodes the weights into shared memory as
 f16 and multiplies on the matrix units (16x16x16 f16 -> f32, VK_KHR_cooperative_matrix),
 MoE tokens grouped by expert, and attention / recurrence kernels that loop over
 the chunk's tokens. GPUs without cooperative matrices use an fp32 tiled GEMM.
+The MoE matmuls of the IQ3_S / IQ3_XXS experts skip the shared-memory step:
+on this GPU a cooperative matrix's elements sit in the invocations exactly like
+the RDNA3 WMMA registers (checked at startup), so each invocation decodes the
+weights of its own row straight into the matrix (`shaders/matmul_direct.glsl`;
+IQ3_S gate+up 11.0 -> 7.8 ms per layer and chunk).
 The f16 inputs shift prompt log-probs slightly (top candidates ~0.1-0.5 vs
 feeding tokens one by one; greedy continuations match in the tests).
+
+### HIP?
+
+HIP kernels were tried (`experiments/hip/`, with numbers): decode would not gain
+(it is bandwidth bound and HIP reads memory no faster than Vulkan, with costlier
+launches); the prefill MoE matmuls were ~1.7x faster in HIP, and the reason
+(decoding into the WMMA registers) is what `matmul_direct.glsl` now does in
+Vulkan. Running HIP kernels inside this engine is not possible on this machine:
+memory shared between Vulkan and HIP is counted twice against the 16 GB GPU
+budget, and the weights alone take 13.3 GB.
 
 ## Layout
 
@@ -44,9 +62,10 @@ engine/
   shaders/     GLSL compute shaders (one file per weight format / operator)
   web/         index.html: the chat UI (embedded into server.exe at build time, cmake/embed.cmake)
   tests/       test_matvec, test_matmul, test_qsa_select, test_tokenizer, test_server.py
-  tools/       chat, server, run_tokens (--prefill/--profile/--dump), bench_matvec, bench_bandwidth
+  tools/       chat, server, run_tokens (--prefill/--profile/--dump), bench_matvec, bench_matmul, bench_bandwidth
   cmake/       embed.cmake (web UI -> byte array)
 scripts/     start-server.ps1 (runs the most recently built server.exe)
+experiments/ hip/: the HIP experiments (not built; see experiments/hip/README.md)
 xmake.lua, CMakeLists.txt   the two (equivalent) builds
 ```
 
@@ -69,9 +88,10 @@ What a build does:
 
 1. Compiles every `engine/shaders/*.comp` with glslc into `<builddir>/shaders/*.spv`;
    each `matvec_<type>.comp` (one per weight format) also into 8 variants through
-   defines (MoE expert ids, fused gate+up, batched matmul, cooperative-matrix matmul):
-   ~140 SPIR-V files. The engine loads them at run time from the directory compiled
-   in as `QWEN4_SHADER_DIR` (an environment variable of that name overrides it).
+   defines (MoE expert ids, fused gate+up, batched matmul, cooperative-matrix matmul),
+   IQ3_S / IQ3_XXS into 2 more (MoE matmuls decoding into the matrices): ~145 SPIR-V
+   files. The engine loads them at run time from the directory compiled in as
+   `QWEN4_SHADER_DIR` (an environment variable of that name overrides it).
 2. Builds the static library `qwen4core` (`engine/src/**`).
 3. Embeds `engine/web/index.html` as a byte array (`<builddir>/generated/web_ui_data.h`)
    into `server.exe`.
@@ -109,7 +129,8 @@ preview), live tok/s while generating, stop, regenerate, edit-and-resend, settin
 
 - `test_matvec`: every weight format (13 types, plain / expert-id variants) vs gguf-py dequantization.
 - `test_matmul`: the batched (prefill) matmuls - plain, grouped by expert, fused gate+up - vs the matvec
-  (WMMA path: f16 tolerance; QWEN4_NO_COOPMAT=1 tests the fp32 path).
+  (WMMA path: f16 tolerance; QWEN4_NO_COOPMAT=1 tests the fp32 path, QWEN4_NO_DIRECT=1 the MoE
+  matmuls through shared memory). `bench_matmul` times them on the model's shapes.
 - `test_qsa_select`: the indexer's top-k block selection vs a CPU reference.
 - `run_tokens --prefill`: last-token logits / greedy continuation vs feeding the prompt one token at a time.
 - `run_tokens --mtp N`: greedy speculative decoding, same tokens as plain decoding; prints tok/s and the

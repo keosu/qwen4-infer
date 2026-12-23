@@ -1,4 +1,6 @@
-#if defined(MATMUL) && defined(COOPMAT)
+#if defined(MATMUL) && defined(DIRECT)
+#include "matmul_direct.glsl"
+#elif defined(MATMUL) && defined(COOPMAT)
 #include "matmul_coop.glsl"
 #elif defined(MATMUL)
 #include "matmul_main.glsl"

@@ -1,0 +1,35 @@
+#version 450
+// Checks the per-invocation element layout of 16x16 cooperative matrices
+// (subgroup size 32) that matmul_direct.glsl relies on:
+//   B: element i of invocation l = row i, column l % 16
+//   C: element i of invocation l = row 2i + l / 16, column l % 16
+// (implementation-defined; AMD RDNA3 = the WMMA register layout).
+// ok[0] = 1 if it holds. Run once by Matvec::init.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) writeonly buffer Ok { uint ok[]; };
+
+shared float16_t sh[256];
+shared float shf[256];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    for (uint i = lane; i < 256; i += 32) {  // element (r, c) = r * 16 + c (exact in f16)
+        sh[i] = float16_t(i);
+        shf[i] = float(i);
+    }
+    barrier();
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c;
+    coopMatLoad(b, sh, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(c, shf, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    bool good = gl_SubgroupSize == 32 && b.length() == 16 && c.length() == 8;
+    for (int i = 0; i < b.length() && good; ++i) good = uint(b[i]) == uint(i) * 16 + lane % 16;
+    for (int i = 0; i < c.length() && good; ++i) good = uint(c[i]) == (2 * uint(i) + lane / 16) * 16 + lane % 16;
+    good = subgroupAll(good);
+    if (lane == 0) ok[0] = good ? 1u : 0u;
+}

@@ -40,6 +40,12 @@ foreach(src ${SHADER_SOURCES})
     compile_shader(${src} ${name}_mmc_id MATMUL COOPMAT MUL_MAT_ID)
     compile_shader(${src} ${name}_mmc_gu MATMUL COOPMAT MUL_MAT_ID GATE_UP)
   endif()
+  # MoE matmuls decoding into the cooperative matrices (formats with dequant16,
+  # Matvec::has_direct)
+  if (name MATCHES "^matvec_(iq3_s|iq3_xxs)$")
+    compile_shader(${src} ${name}_mmd_id MATMUL DIRECT MUL_MAT_ID)
+    compile_shader(${src} ${name}_mmd_gu MATMUL DIRECT MUL_MAT_ID GATE_UP)
+  endif()
 endforeach()
 add_custom_target(shaders ALL DEPENDS ${SPV_FILES})
 
@@ -106,6 +112,9 @@ target_link_libraries(test_matvec PRIVATE qwen4core)
 
 add_executable(bench_matvec tools/bench_matvec.cpp)
 target_link_libraries(bench_matvec PRIVATE qwen4core)
+
+add_executable(bench_matmul tools/bench_matmul.cpp)
+target_link_libraries(bench_matmul PRIVATE qwen4core)
 
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE qwen4core)

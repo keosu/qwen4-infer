@@ -69,8 +69,11 @@ public:
 
     const vkc::Buffer& grids() const { return grids_; }
     enum class Variant { Plain, Ids, GateUp, MM, MMId, MMGateUp };
-    // e.g. "matvec_iq3_s_id.spv"; `coop`: cooperative-matrix matmul ("_mmc*")
-    static std::string shader_for(gguf::Type t, Variant v, bool coop = false);
+    // e.g. "matvec_iq3_s_id.spv"; `coop`: cooperative-matrix matmul ("_mmc*");
+    // `direct`: the MoE matmul decoding into the matrices ("_mmd*", matmul_direct.glsl)
+    static std::string shader_for(gguf::Type t, Variant v, bool coop = false, bool direct = false);
+    // formats with a matmul_direct.glsl variant (dequant16): the build compiles them for these
+    static bool has_direct(gguf::Type t);
     bool coop() const { return coop_; }  // batched matmuls on cooperative matrices (WMMA)
 
 private:
@@ -80,14 +83,16 @@ private:
         uint32_t bm, bn;
         bool coop;
         std::vector<uint32_t> spec;
+        bool direct = false;  // matmul_direct.glsl (subgroup size 32)
     };
-    MMShape mm_shape(Variant v, uint32_t K, uint32_t N, uint32_t T) const;
+    MMShape mm_shape(gguf::Type t, Variant v, uint32_t K, uint32_t N, uint32_t T) const;
     // `nt`: tokens per dispatch of the matvec variants (spec constant NT)
     const vkc::Pipeline& pipeline(const vkc::Context& ctx, gguf::Type t, Variant v, const MMShape* mm = nullptr,
                                   uint32_t nt = 1);
     vkc::Buffer grids_;
     bool coop_ = false;
-    std::map<std::tuple<gguf::Type, Variant, bool, std::vector<uint32_t>>, vkc::Pipeline> pipelines_;
+    bool direct_ = false;  // MoE matmuls with matmul_direct.glsl where the format has it
+    std::map<std::tuple<gguf::Type, Variant, bool, bool, std::vector<uint32_t>>, vkc::Pipeline> pipelines_;
 };
 
 }  // namespace qwen4

@@ -23,7 +23,7 @@
 #include <numeric>
 #include <sstream>
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     if (argc < 4) {
         std::printf("usage: run_tokens MODEL.gguf NGRAM.gguf --tokens a,b,c [--gen N] [--dump FILE]\n");
         return 2;
@@ -157,4 +157,13 @@ int main(int argc, char** argv) {
     if (prefill && profile) std::printf("\nlast prefill chunk:"), model.print_profile(true);
     model.print_profile();  // per-stage breakdown of the last step (with --profile)
     return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 1;
+    }
 }

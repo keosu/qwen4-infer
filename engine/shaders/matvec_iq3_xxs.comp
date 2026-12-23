@@ -30,4 +30,16 @@ void dequant32(uint blk, uint sub, out vec4 w[8]) {
         w[2 * l + 1] = db * u8x4(gridw(GRID_IQ3XXS + byte8(q0, q1, 2 * l + 1))) * sign4(sg >> 4);
     }
 }
+#ifdef DIRECT
+// Weights k = 16*hf .. 16*hf+15 of sub-block `sub` as f16 pairs (matmul_direct.glsl).
+void dequant16(uint blk, uint sub, uint hf, out uint w[8]) {
+    const uint a = w32(blk + 68 + 4 * sub);
+    const float16_t d = float16_t(f16_lo(blk) * (0.5 + float(a >> 28)) * 0.5);
+    const uint qw = w32(blk + 4 + 8 * sub + 4 * hf);  // 4 grid indices
+    [[unroll]] for (uint l = 0; l < 2; ++l) {
+        const uint sg = ksign((a >> (7 * (2 * hf + l))) & 127u);
+        put8(w, 4 * l, signs4(quads[(qw >> (16 * l)) & 0xFFu], sg), signs4(quads[(qw >> (16 * l + 8)) & 0xFFu], sg >> 4), d);
+    }
+}
+#endif
 #include "matvec_main.glsl"

@@ -21,7 +21,9 @@
 
 #include "iq_grid_layout.h"
 
+#ifndef DIRECT  // (matmul_direct.glsl: a specialization constant)
 layout(local_size_x = 256) in;  // one sub-block per thread, see matvec_main.glsl
+#endif
 
 layout(std430, binding = 0) readonly buffer Weights { uint wq[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
@@ -53,6 +55,29 @@ shared uint sgrid[SHMEM_WORDS];
 uint gridw(uint i) { return sgrid[i - SHMEM_BASE]; }
 #else
 uint gridw(uint i) { return grid[i]; }
+#endif
+
+#ifdef DIRECT  // matmul_direct.glsl: the codebook as 4 f16 per entry in shared memory, f16 decoding
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+shared uvec2 quads[SHMEM_WORDS];
+// codebook entry i (4 bytes) as 4 f16
+uvec2 grid_quad(uint i) {
+    const uint g = grid[SHMEM_BASE + i];
+    return uvec2(packFloat2x16(f16vec2(float(g & 0xFFu), float((g >> 8) & 0xFFu))),
+                 packFloat2x16(f16vec2(float((g >> 16) & 0xFFu), float(g >> 24))));
+}
+// value j of q negated where bit j of s is set (flips the f16 sign bits)
+uvec2 signs4(uvec2 q, uint s) {
+    return q ^ uvec2(((s & 1u) << 15) | ((s & 2u) << 30), ((s & 4u) << 13) | ((s & 8u) << 28));
+}
+// the 8 values of two quads times d into w[o .. o+3] (f16 pairs)
+void put8(inout uint w[8], uint o, uvec2 g1, uvec2 g2, float16_t d) {
+    const f16vec2 s = f16vec2(d);
+    w[o] = packFloat2x16(unpackFloat2x16(g1.x) * s);
+    w[o + 1] = packFloat2x16(unpackFloat2x16(g1.y) * s);
+    w[o + 2] = packFloat2x16(unpackFloat2x16(g2.x) * s);
+    w[o + 3] = packFloat2x16(unpackFloat2x16(g2.y) * s);
+}
 #endif
 
 // This thread's 32 x values (8 vec4), loaded once by matvec_main.glsl and

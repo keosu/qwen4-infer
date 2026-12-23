@@ -1,0 +1,1526 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 201943e..3a20092 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -41,6 +41,40 @@ foreach(src ${SHADER_SOURCES})
+     compile_shader(${src} ${name}_mmc_gu MATMUL COOPMAT MUL_MAT_ID GATE_UP)
+   endif()
+ endforeach()
++
++# ---------------------------------------------------------------------------
++# HIP kernels (optional): hip/*.hip -> build/shaders/<name>.hsaco, compiled by
++# the HIP SDK's hipcc for one GPU architecture. Found through HIP_PATH (the SDK
++# root, with include/hip and bin/hipcc). Without it the engine is Vulkan only;
++# at run time the driver's HIP runtime is loaded if present (src/model/hip_moe.h).
++# ---------------------------------------------------------------------------
++set(QWEN4_HIP_ARCH gfx1150 CACHE STRING "GPU architecture of the HIP kernels")
++set(QWEN4_HIP_FOUND OFF)
++if (DEFINED ENV{HIP_PATH})
++  file(TO_CMAKE_PATH "$ENV{HIP_PATH}" HIP_ROOT)
++  find_program(QWEN4_HIPCC NAMES hipcc hipcc.exe PATHS ${HIP_ROOT}/bin NO_DEFAULT_PATH)
++  if (QWEN4_HIPCC AND EXISTS ${HIP_ROOT}/include/hip/hip_runtime_api.h)
++    set(QWEN4_HIP_FOUND ON)
++  endif()
++endif()
++option(QWEN4_HIP "build the HIP kernels (needs the HIP SDK through HIP_PATH)" ${QWEN4_HIP_FOUND})
++if (QWEN4_HIP)
++  file(GLOB HIP_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hip/*.hip)
++  file(GLOB HIP_INCLUDES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/hip/*.h)
++  foreach(src ${HIP_SOURCES})
++    get_filename_component(name ${src} NAME_WE)
++    set(hsaco ${SHADER_OUT_DIR}/${name}.hsaco)
++    add_custom_command(
++      OUTPUT ${hsaco}
++      COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUT_DIR}
++      COMMAND ${QWEN4_HIPCC} --genco --offload-arch=${QWEN4_HIP_ARCH} -O3 -std=c++20
++              -I ${CMAKE_CURRENT_SOURCE_DIR}/hip ${src} -o ${hsaco}
++      DEPENDS ${src} ${HIP_INCLUDES}
++      COMMENT "hipcc ${name}"
++      VERBATIM)
++    list(APPEND SPV_FILES ${hsaco})
++  endforeach()
++endif()
+ add_custom_target(shaders ALL DEPENDS ${SPV_FILES})
+ 
+ # ---------------------------------------------------------------------------
+@@ -56,6 +90,7 @@ add_library(qwen4core STATIC
+   src/model/quant.cpp
+   src/model/repack.cpp
+   src/model/weights.cpp
++  src/model/hip_moe.cpp
+   src/model/qwen4.cpp
+   src/host/tokenizer.cpp
+   src/host/row_reader.cpp
+@@ -65,8 +100,12 @@ add_library(qwen4core STATIC
+   src/host/conversation.cpp
+   src/host/speculative.cpp
+ )
+-target_include_directories(qwen4core PUBLIC src shaders)
++target_include_directories(qwen4core PUBLIC src shaders hip)
+ target_link_libraries(qwen4core PUBLIC Vulkan::Vulkan)
++if (QWEN4_HIP)  # host side: only the runtime API headers (the DLL is loaded at run time)
++  target_include_directories(qwen4core PRIVATE ${HIP_ROOT}/include)
++  target_compile_definitions(qwen4core PRIVATE QWEN4_HIP)
++endif()
+ target_compile_definitions(qwen4core PUBLIC QWEN4_SHADER_DIR="${SHADER_OUT_DIR}")
+ add_dependencies(qwen4core shaders)
+ 
+@@ -107,6 +146,9 @@ target_link_libraries(test_matvec PRIVATE qwen4core)
+ add_executable(bench_matvec tools/bench_matvec.cpp)
+ target_link_libraries(bench_matvec PRIVATE qwen4core)
+ 
++add_executable(bench_matmul tools/bench_matmul.cpp)
++target_link_libraries(bench_matmul PRIVATE qwen4core)
++
+ add_executable(test_tokenizer tests/test_tokenizer.cpp)
+ target_link_libraries(test_tokenizer PRIVATE qwen4core)
+ 
+diff --git a/engine/hip/moe_args.h b/engine/hip/moe_args.h
+new file mode 100644
+index 0000000..7e5c3e4
+--- /dev/null
++++ b/engine/hip/moe_args.h
+@@ -0,0 +1,33 @@
++// Kernel arguments of the HIP MoE matmuls, shared by the kernels
++// (engine/hip/moe_matmul.hip, compiled by clang) and the host side
++// (engine/src/model/hip_moe.cpp, compiled by MSVC): plain integers only, so the
++// layout is the same for both compilers.
++#ifndef QWEN4_HIP_MOE_ARGS_H
++#define QWEN4_HIP_MOE_ARGS_H
++
++#include <stdint.h>
++
++// Tile of one workgroup: QWEN4_MOE_WAVES waves of 32 lanes, 16 weight rows per
++// wave; up to 16 * QWEN4_MOE_TOKEN_GROUPS assignments (tokens), in groups of 16
++// (empty groups are skipped). Measured best on the 890M (engine/tools/bench_matmul).
++#define QWEN4_MOE_WAVES 8
++#define QWEN4_MOE_TOKEN_GROUPS 4
++#define QWEN4_MOE_BM (16 * QWEN4_MOE_WAVES)
++#define QWEN4_MOE_BN (16 * QWEN4_MOE_TOKEN_GROUPS)
++
++struct MoeArgs {
++    uint64_t w;        // device address of expert 0 (gate matrices with gate+up)
++    uint64_t x;        // f32 activations; row r at x + r * x_stride floats
++    uint64_t y;        // f32 output; assignment a at y + a * y_stride floats
++    uint64_t groups;   // u32 offs[n_expert + 1], then the assignments ordered by expert
++    uint64_t grid;     // u32 codebook of the weight format (iq_tables.h layout)
++    uint32_t K, N;     // columns (multiple of 256), rows of one expert matrix
++    uint32_t x_stride, y_stride;
++    uint32_t expert_stride;     // bytes per expert matrix
++    uint32_t n_used;            // experts per token
++    uint32_t x_per_assignment;  // 1: X row = assignment (down); 0: X row = assignment / n_used
++    uint32_t up_offset;         // gate+up: bytes from the gate matrices to the up matrices
++    uint32_t n_expert;
++};
++
++#endif
+diff --git a/engine/hip/moe_matmul.hip b/engine/hip/moe_matmul.hip
+new file mode 100644
+index 0000000..19340b2
+--- /dev/null
++++ b/engine/hip/moe_matmul.hip
+@@ -0,0 +1,250 @@
++// MoE expert matmuls of a prefill chunk on the matrix units (WMMA), in HIP.
++//
++// Same contract as the Vulkan grouped matmul (shaders/matmul_coop.glsl with
++// MUL_MAT_ID): the chunk's assignments a = token * n_used + slot are grouped by
++// expert (shaders/moe_group.comp writes groups = offs[n_expert + 1] followed by
++// the assignment list); workgroup (x, y, z) computes rows [x*BM, x*BM + BM) of
++// expert y for the z-th tile of BN of that expert's assignments:
++//     down:     Y[a][row] = W_e[row] . X[a]
++//     gate+up:  Y[a][row] = silu(G_e[row] . X[a / n_used]) * (U_e[row] . X[a / n_used])
++//
++// Why HIP for this: on gfx11 the WMMA register layouts are documented, so each
++// lane decodes the quantized weights of *its own* row straight into a WMMA B
++// fragment. The Vulkan cooperative-matrix version has to store every decoded
++// tile to shared memory and coopMatLoad it back (the fragment layout is opaque
++// there); here only the activations go through shared memory.
++//
++// gfx11 WMMA (wave32), D = A x B + C, 16 x 16 x 16, f16 inputs, f32 accumulators:
++//   A (M x K): lane l holds row l % 16, 16 consecutive k   (lanes 16-31: copy of 0-15)
++//   B (K x N): lane l holds column l % 16, 16 consecutive k (lanes 16-31: copy of 0-15)
++//   C (M x N): lane l holds column l % 16, rows 2i + l / 16 (i = 0..7)
++// with M = tokens (A: activations, from shared memory) and N = weight rows
++// (B: decoded weights), so a lane's accumulators are one weight row x 8 tokens.
++//
++// A 32-weight sub-block of a row is decoded half by lane l (k 0..15) and half
++// by lane l + 16 (k 16..31); v_permlanex16 swaps the halves, so both lanes get
++// the B fragments of both 16-k steps (the replication WMMA needs) and nothing
++// is decoded twice.
++#include <hip/hip_runtime.h>
++
++#include "moe_args.h"
++
++typedef _Float16 half16 __attribute__((ext_vector_type(16)));
++typedef _Float16 half2v __attribute__((ext_vector_type(2)));
++typedef float float8 __attribute__((ext_vector_type(8)));
++typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
++
++namespace {
++
++constexpr uint32_t kBlockElems = 256;
++constexpr uint32_t kChunkK = 256;             // activations staged per k step (one block)
++constexpr uint32_t kXStride = kChunkK + 8;    // halves per staged token row (+8: no bank conflicts)
++
++__device__ inline uint32_t pack_half2(float a, float b) {
++    return __builtin_bit_cast(uint32_t, half2v{(_Float16)a, (_Float16)b});
++}
++// 4 grid bytes -> 4 f16 (two words)
++__device__ inline uint2 bytes_to_halves(uint32_t g) {
++    return make_uint2(pack_half2((float)(g & 0xFFu), (float)((g >> 8) & 0xFFu)),
++                      pack_half2((float)((g >> 16) & 0xFFu), (float)(g >> 24)));
++}
++// Negates value j of the 4 f16 in q when bit j of s is set (flips the sign bits).
++__device__ inline uint2 apply_signs(uint2 q, uint32_t s) {
++    return make_uint2(q.x ^ (((s & 1u) << 15) | ((s & 2u) << 30)), q.y ^ (((s & 4u) << 13) | ((s & 8u) << 28)));
++}
++__device__ inline uint32_t scale_half2(uint32_t v, half2v s) {
++    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(half2v, v) * s);
++}
++// Writes 8 grid values (two quads, already signed) times the scale into out[o..o+3].
++__device__ inline void put8(u32x8& out, int o, uint2 g1, uint2 g2, _Float16 d) {
++    const half2v s = {d, d};
++    out[o + 0] = scale_half2(g1.x, s);
++    out[o + 1] = scale_half2(g1.y, s);
++    out[o + 2] = scale_half2(g2.x, s);
++    out[o + 3] = scale_half2(g2.y, s);
++}
++__device__ inline _Float16 f16_lo(uint32_t w) { return __builtin_bit_cast(_Float16, (uint16_t)(w & 0xFFFFu)); }
++// ggml ksigns_iq2xs: 7 sign bits plus their parity as the 8th
++__device__ inline uint32_t ksign(uint32_t s7) { return s7 | ((__builtin_popcount(s7) & 1u) << 7); }
++
++// ---- weight formats (repacked layouts, see src/model/repack.h) --------------
++// Each format: kBlockBytes, kWords (32-bit words per block), kQuads (codebook
++// entries of 4 values, kept in shared memory as 4 f16), quad(grid, i) to build
++// them, and decode<S>(b, hf, quads): the 16 weights k = 16*hf .. 16*hf + 15 of
++// sub-block S of the block held in b[] as 8 words of f16 pairs.
++// S is a template parameter so b[] is only indexed by constants (stays in VGPRs).
++
++// IQ3_S (112 bytes): { f16 d; pad; u8 qs[64] at 4; u8 qh[8] at 68; u8 signs[32] at 76;
++// u8 scales[4] at 108 }; sub-block scale d * (1 + 2 * nibble); 9-bit grid index.
++struct Iq3S {
++    static constexpr uint32_t kBlockBytes = 112, kWords = 28, kQuads = 512;
++    static __device__ uint2 quad(const uint32_t* grid, uint32_t i) { return bytes_to_halves(grid[i]); }
++    template <int S>
++    static __device__ u32x8 decode(const uint32_t* b, uint32_t hf, const uint2* quads) {
++        const uint32_t nib = (b[27] >> (4 * S)) & 0xFu;
++        const _Float16 d = (_Float16)((float)f16_lo(b[0]) * (float)(1u + 2u * nib));
++        const uint32_t qw = hf ? b[2 + 2 * S] : b[1 + 2 * S];                         // 4 low index bytes
++        const uint32_t qh = ((b[17 + S / 4] >> (8 * (S & 3))) & 0xFFu) >> (4 * hf);  // their 9th bits
++        const uint32_t sw = hf ? (b[19 + S] >> 16) : b[19 + S];                       // 2 sign bytes
++        u32x8 out;
++#pragma unroll
++        for (int l = 0; l < 2; ++l) {
++            const uint32_t i1 = ((qw >> (16 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 256u);
++            const uint32_t i2 = ((qw >> (16 * l + 8)) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u);
++            const uint32_t sb = (sw >> (8 * l)) & 0xFFu;
++            put8(out, 4 * l, apply_signs(quads[i1], sb), apply_signs(quads[i2], sb >> 4), d);
++        }
++        return out;
++    }
++};
++
++// IQ3_XXS (100 bytes): { f16 d; pad; u8 grid_idx[64] at 4; u32 scales_signs[8] at 68 };
++// sub-block word a: four 7-bit sign indices + 4-bit scale (d * (0.5 + a >> 28) / 2).
++struct Iq3Xxs {
++    static constexpr uint32_t kBlockBytes = 100, kWords = 25, kQuads = 256;
++    static __device__ uint2 quad(const uint32_t* grid, uint32_t i) { return bytes_to_halves(grid[i]); }
++    template <int S>
++    static __device__ u32x8 decode(const uint32_t* b, uint32_t hf, const uint2* quads) {
++        const uint32_t a = b[17 + S];
++        const _Float16 d = (_Float16)((float)f16_lo(b[0]) * (0.5f + (float)(a >> 28)) * 0.5f);
++        const uint32_t qw = hf ? b[2 + 2 * S] : b[1 + 2 * S];
++        u32x8 out;
++#pragma unroll
++        for (int l = 0; l < 2; ++l) {
++            const uint32_t sb = ksign((a >> (7 * (2 * hf + l))) & 127u);
++            put8(out, 4 * l, apply_signs(quads[(qw >> (16 * l)) & 0xFFu], sb),
++                 apply_signs(quads[(qw >> (16 * l + 8)) & 0xFFu], sb >> 4), d);
++        }
++        return out;
++    }
++};
++
++// Lane l <-> lane l ^ 16 (the other half of the wave32)
++__device__ inline u32x8 swap_halves(u32x8 v) {
++    u32x8 r;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) r[i] = __builtin_amdgcn_permlanex16(v[i], v[i], 0x76543210u, 0xfedcba98u, false, false);
++    return r;
++}
++
++template <class F>
++__device__ inline void load_block(uint32_t* b, const uint8_t* p) {
++    if constexpr (F::kBlockBytes % 16 == 0) {
++#pragma unroll
++        for (uint32_t i = 0; i < F::kWords / 4; ++i) *(uint4*)(b + 4 * i) = ((const uint4*)p)[i];
++    } else {
++#pragma unroll
++        for (uint32_t i = 0; i < F::kWords; ++i) b[i] = ((const uint32_t*)p)[i];
++    }
++}
++
++template <class F, int NW, int NTG, bool GU>
++__device__ void moe_mm(const MoeArgs& a) {
++    constexpr uint32_t BM = 16 * NW, BN = 16 * NTG, kW = F::kWords;
++    __shared__ uint2 quads[F::kQuads];
++    __shared__ _Float16 xs[BN * kXStride];
++    __shared__ uint32_t xrow[BN];
++
++    const uint32_t tid = threadIdx.x, wave = tid / 32, lane = tid % 32, l16 = lane % 16, hi = lane / 16;
++    const uint32_t* groups = (const uint32_t*)a.groups;
++    const uint32_t e = blockIdx.y, tile0 = blockIdx.z * BN;
++    const uint32_t first = groups[e], n_group = groups[e + 1] - first;
++    if (tile0 >= n_group) return;  // uniform: this expert has no assignments in this tile
++    const uint32_t n_items = min(BN, n_group - tile0);
++    const uint32_t* list = groups + a.n_expert + 1 + first + tile0;
++
++    for (uint32_t i = tid; i < F::kQuads; i += NW * 32) quads[i] = F::quad((const uint32_t*)a.grid, i);
++    for (uint32_t i = tid; i < BN; i += NW * 32)
++        xrow[i] = i < n_items ? (a.x_per_assignment ? list[i] : list[i] / a.n_used) : ~0u;
++
++    // this lane's weight row (clamped: rows past N compute garbage that is not stored)
++    const uint32_t row = blockIdx.x * BM + wave * 16 + l16;
++    const uint32_t row_bytes = (a.K / kBlockElems) * F::kBlockBytes;
++    const uint8_t* wrow = (const uint8_t*)a.w + (size_t)e * a.expert_stride + (size_t)min(row, a.N - 1) * row_bytes;
++    const float* x = (const float*)a.x;
++
++    float8 acc[NTG], accu[NTG];
++#pragma unroll
++    for (int t = 0; t < NTG; ++t) acc[t] = float8{}, accu[t] = float8{};
++
++    const uint32_t n_kb = a.K / kBlockElems;
++    const uint32_t n_tg = (n_items + 15) / 16;  // token groups with assignments (the rest are skipped)
++    for (uint32_t kb = 0; kb < n_kb; ++kb) {
++        __syncthreads();  // previous activations consumed (and xrow / quads written, first time)
++        // stage the tile's activations of this k step as f16 (empty token groups are not read)
++        for (uint32_t i = tid; i < n_tg * 16 * (kChunkK / 4); i += NW * 32) {
++            const uint32_t j = i / (kChunkK / 4), q = i % (kChunkK / 4);
++            const uint32_t xr = xrow[j];
++            const float4 v = xr != ~0u ? *(const float4*)(x + (size_t)xr * a.x_stride + kb * kChunkK + q * 4) : float4{};
++            *(uint2*)(xs + j * kXStride + q * 4) = make_uint2(pack_half2(v.x, v.y), pack_half2(v.z, v.w));
++        }
++        uint32_t b[kW], bu[kW];
++        load_block<F>(b, wrow + kb * F::kBlockBytes);
++        if constexpr (GU) load_block<F>(bu, wrow + a.up_offset + kb * F::kBlockBytes);
++        __syncthreads();
++
++        auto sub = [&]<int S>() {
++            const u32x8 own = F::template decode<S>(b, hi, quads);
++            const u32x8 oth = swap_halves(own);
++            const half16 b0 = __builtin_bit_cast(half16, hi ? oth : own);  // k 0..15 of the sub-block
++            const half16 b1 = __builtin_bit_cast(half16, hi ? own : oth);  // k 16..31
++            half16 u0, u1;
++            if constexpr (GU) {
++                const u32x8 ownu = F::template decode<S>(bu, hi, quads);
++                const u32x8 othu = swap_halves(ownu);
++                u0 = __builtin_bit_cast(half16, hi ? othu : ownu);
++                u1 = __builtin_bit_cast(half16, hi ? ownu : othu);
++            }
++#pragma unroll
++            for (int t = 0; t < NTG; ++t) {
++                if (t > 0 && (uint32_t)t >= n_tg) break;  // uniform
++                const _Float16* xp = xs + (t * 16 + l16) * kXStride + S * 32;
++                const half16 a0 = *(const half16*)xp, a1 = *(const half16*)(xp + 16);
++                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, acc[t]);
++                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, acc[t]);
++                if constexpr (GU) {
++                    accu[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, u0, accu[t]);
++                    accu[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, u1, accu[t]);
++                }
++            }
++        };
++        sub.template operator()<0>();
++        sub.template operator()<1>();
++        sub.template operator()<2>();
++        sub.template operator()<3>();
++        sub.template operator()<4>();
++        sub.template operator()<5>();
++        sub.template operator()<6>();
++        sub.template operator()<7>();
++    }
++
++    // lane: weight row `row`, tokens t*16 + 2i + hi; 16 lanes write 16 consecutive floats
++    if (row >= a.N) return;
++    float* y = (float*)a.y;
++#pragma unroll
++    for (int t = 0; t < NTG; ++t)
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const uint32_t m = t * 16 + 2 * i + hi;
++            if (m >= n_items) continue;
++            float v = acc[t][i];
++            if constexpr (GU) v = v / (1.0f + __expf(-v)) * accu[t][i];
++            y[(size_t)list[m] * a.y_stride + row] = v;
++        }
++}
++
++}  // namespace
++
++// Entry points (looked up by name from the host): moe_<format>[_gu]
++#define QWEN4_MOE_ENTRY(name, F)                                                                                     \
++    extern "C" __global__ void __launch_bounds__(QWEN4_MOE_WAVES * 32) moe_##name(MoeArgs a) {                      \
++        moe_mm<F, QWEN4_MOE_WAVES, QWEN4_MOE_TOKEN_GROUPS, false>(a);                                               \
++    }                                                                                                                \
++    extern "C" __global__ void __launch_bounds__(QWEN4_MOE_WAVES * 32) moe_##name##_gu(MoeArgs a) {                 \
++        moe_mm<F, QWEN4_MOE_WAVES, QWEN4_MOE_TOKEN_GROUPS, true>(a);                                                \
++    }
++
++#ifndef QWEN4_MOE_NO_ENTRIES
++QWEN4_MOE_ENTRY(iq3_s, Iq3S)
++QWEN4_MOE_ENTRY(iq3_xxs, Iq3Xxs)
++#endif
+diff --git a/engine/src/model/hip_moe.cpp b/engine/src/model/hip_moe.cpp
+new file mode 100644
+index 0000000..2099590
+--- /dev/null
++++ b/engine/src/model/hip_moe.cpp
+@@ -0,0 +1,260 @@
++#include "model/hip_moe.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++#include <type_traits>
++
++#ifndef QWEN4_HIP  // built without the HIP SDK: Vulkan only
++
++namespace qwen4 {
++struct HipMoe::Impl {};
++HipMoe::HipMoe(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
++HipMoe::~HipMoe() = default;
++std::unique_ptr<HipMoe> HipMoe::create(const vkc::Context&) { return nullptr; }
++bool HipMoe::supports(gguf::Type) const { return false; }
++HipMoe::Launch HipMoe::grouped(const QMatrix&, const QMatrix*, const vkc::BufferRange&, uint32_t, uint32_t, uint32_t,
++                               const vkc::BufferRange&, uint32_t, bool, const vkc::BufferRange&, uint32_t) {
++    throw std::logic_error("built without HIP");
++}
++void HipMoe::run(const Launch*, size_t) { throw std::logic_error("built without HIP"); }
++}  // namespace qwen4
++
++#else
++
++#include "model/iq_tables.h"
++
++#define __HIP_PLATFORM_AMD__
++#include <hip/hip_runtime_api.h>
++#include <windows.h>
++
++#include <map>
++#include <vector>
++
++namespace qwen4 {
++
++namespace {
++
++// The HIP runtime functions the engine uses, from the driver's DLL (looked up
++// by name, so building needs only the SDK headers, not its import library).
++#define QWEN4_HIP_FUNCTIONS(X)                                                                         \
++    X(hipGetErrorString) X(hipGetDeviceCount) X(hipGetDevicePropertiesR0600) X(hipSetDevice)            \
++    X(hipModuleLoad) X(hipModuleUnload) X(hipModuleGetFunction) X(hipModuleLaunchKernel)                \
++    X(hipStreamCreateWithFlags) X(hipStreamDestroy) X(hipStreamSynchronize) X(hipImportExternalMemory) \
++    X(hipDestroyExternalMemory) X(hipHostRegister) X(hipHostUnregister) X(hipMemcpy)
++struct Api {
++#define QWEN4_HIP_DECLARE(name) decltype(&::name) name = nullptr;
++    QWEN4_HIP_FUNCTIONS(QWEN4_HIP_DECLARE)
++#undef QWEN4_HIP_DECLARE
++    // (overloaded by templates in the header: spelled out)
++    hipError_t (*hipMalloc)(void**, size_t) = nullptr;
++    hipError_t (*hipFree)(void*) = nullptr;
++    hipError_t (*hipHostGetDevicePointer)(void**, void*, unsigned int) = nullptr;
++    hipError_t (*hipExternalMemoryGetMappedBuffer)(void**, hipExternalMemory_t, const hipExternalMemoryBufferDesc*) = nullptr;
++
++    // empty string on success, else what is missing
++    std::string load() {
++        HMODULE dll = LoadLibraryA("amdhip64_7.dll");
++        if (!dll) return "no HIP runtime (amdhip64_7.dll)";
++        bool ok = true;
++        auto get = [&](auto& fn, const char* name) {
++            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(dll, name));
++            ok = ok && fn;
++        };
++#define QWEN4_HIP_LOAD(name) get(name, #name);
++        QWEN4_HIP_FUNCTIONS(QWEN4_HIP_LOAD)
++#undef QWEN4_HIP_LOAD
++        get(hipMalloc, "hipMalloc");
++        get(hipFree, "hipFree");
++        get(hipHostGetDevicePointer, "hipHostGetDevicePointer");
++        get(hipExternalMemoryGetMappedBuffer, "hipExternalMemoryGetMappedBuffer");
++        return ok ? "" : "the HIP runtime lacks a needed function";
++    }
++};
++
++// The expert formats with a kernel: entry point name (moe_<name>[_gu]) and codebook.
++struct Format {
++    gguf::Type type;
++    const char* name;
++    const uint32_t* grid;
++    size_t grid_words;
++};
++const Format kFormats[] = {
++    {gguf::Type::IQ3_S, "iq3_s", iq::iq3s_grid, 512},
++    {gguf::Type::IQ3_XXS, "iq3_xxs", iq::iq3xxs_grid, 256},
++};
++
++}  // namespace
++
++struct HipMoe::Impl {
++    const vkc::Context& ctx;
++    Api api;
++    int device = 0;
++    hipModule_t module = nullptr;
++    hipStream_t stream = nullptr;
++    struct Kernels {
++        hipFunction_t plain = nullptr, gate_up = nullptr;
++        void* grid = nullptr;  // device copy of the codebook
++    };
++    std::map<gguf::Type, Kernels> kernels;
++    // Vulkan buffers made visible to HIP: device address, import handle or registered host pointer
++    struct Shared {
++        void* ptr = nullptr;
++        hipExternalMemory_t ext = nullptr;
++        void* host = nullptr;
++    };
++    std::map<VkBuffer, Shared> shared;
++
++    explicit Impl(const vkc::Context& c) : ctx(c) {}
++
++    void check(hipError_t e, const char* what) const {
++        if (e != hipSuccess) throw std::runtime_error(std::string("HIP: ") + what + ": " + api.hipGetErrorString(e));
++    }
++
++    // Device address of a Vulkan buffer range (the buffer is shared on first use).
++    uint64_t address(const vkc::BufferRange& r) {
++        const vkc::Buffer& b = *r.buffer;
++        auto it = shared.find(b.buffer);
++        if (it == shared.end()) {
++            Shared s;
++            if (b.kind == vkc::MemKind::DeviceShared) {
++                HANDLE h = b.export_win32(ctx);
++                hipExternalMemoryHandleDesc d{};
++                d.type = hipExternalMemoryHandleTypeOpaqueWin32;
++                d.handle.win32.handle = h;
++                d.size = b.alloc_size;
++                const hipError_t e = api.hipImportExternalMemory(&s.ext, &d);
++                CloseHandle(h);  // (the import does not take ownership)
++                check(e, "import of a Vulkan buffer");
++                hipExternalMemoryBufferDesc bd{};
++                bd.size = b.size;
++                check(api.hipExternalMemoryGetMappedBuffer(&s.ptr, s.ext, &bd), "mapping an imported buffer");
++            } else if (b.mapped && b.kind != vkc::MemKind::DeviceLocal) {
++                // host heap: the driver does not export it, but its CPU mapping can be registered
++                check(api.hipHostRegister(b.mapped, b.size, hipHostRegisterMapped), "hipHostRegister");
++                s.host = b.mapped;
++                check(api.hipHostGetDevicePointer(&s.ptr, b.mapped, 0), "hipHostGetDevicePointer");
++            } else {
++                throw std::runtime_error("HIP: buffer not shareable (create it as MemKind::DeviceShared)");
++            }
++            it = shared.emplace(b.buffer, s).first;
++        }
++        return reinterpret_cast<uint64_t>(it->second.ptr) + r.offset;
++    }
++
++    ~Impl() {
++        for (auto& [vk, s] : shared) {
++            if (s.ext) api.hipFree(s.ptr), api.hipDestroyExternalMemory(s.ext);
++            if (s.host) api.hipHostUnregister(s.host);
++        }
++        for (auto& [t, k] : kernels)
++            if (k.grid) api.hipFree(k.grid);
++        if (module) api.hipModuleUnload(module);
++        if (stream) api.hipStreamDestroy(stream);
++    }
++};
++
++HipMoe::HipMoe(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
++HipMoe::~HipMoe() = default;
++
++std::unique_ptr<HipMoe> HipMoe::create(const vkc::Context& ctx) {
++    auto off = [](const std::string& why) {
++        std::printf("HIP: not used (%s)\n", why.c_str());
++        return nullptr;
++    };
++    if (const char* e = std::getenv("QWEN4_NO_HIP"); e && *e && *e != '0') return off("QWEN4_NO_HIP");
++    if (!ctx.external_memory || !ctx.luid_valid) return off("Vulkan cannot share memory with HIP");
++    auto impl = std::make_unique<Impl>(ctx);
++    Api& api = impl->api;
++    if (std::string why = api.load(); !why.empty()) return off(why);
++
++    // the HIP device that is the Vulkan GPU
++    int n = 0;
++    if (api.hipGetDeviceCount(&n) != hipSuccess) n = 0;
++    hipDeviceProp_tR0600 prop{};
++    bool found = false;
++    for (int d = 0; d < n && !found; ++d) {
++        if (api.hipGetDevicePropertiesR0600(&prop, d) != hipSuccess) continue;
++        if (std::memcmp(prop.luid, ctx.luid, sizeof ctx.luid) == 0) impl->device = d, found = true;
++    }
++    if (!found) return off("no HIP device matches the Vulkan GPU");
++    try {
++        impl->check(api.hipSetDevice(impl->device), "hipSetDevice");
++        // kernels: built for one GPU architecture; loading fails on any other
++        const std::string path = vkc::shader_dir() + "/moe_matmul.hsaco";
++        if (api.hipModuleLoad(&impl->module, path.c_str()) != hipSuccess)
++            return off("cannot load " + path + " for " + prop.gcnArchName);
++        for (const Format& f : kFormats) {
++            Impl::Kernels k;
++            const std::string name = std::string("moe_") + f.name;
++            impl->check(api.hipModuleGetFunction(&k.plain, impl->module, name.c_str()), name.c_str());
++            impl->check(api.hipModuleGetFunction(&k.gate_up, impl->module, (name + "_gu").c_str()), name.c_str());
++            impl->check(api.hipMalloc(&k.grid, f.grid_words * 4), "hipMalloc");
++            impl->check(api.hipMemcpy(k.grid, f.grid, f.grid_words * 4, hipMemcpyHostToDevice), "hipMemcpy");
++            impl->kernels[f.type] = k;
++        }
++        impl->check(api.hipStreamCreateWithFlags(&impl->stream, hipStreamNonBlocking), "hipStreamCreate");
++    } catch (const std::exception& e) {
++        return off(e.what());
++    }
++    std::string formats;
++    for (const Format& f : kFormats) formats += std::string(formats.empty() ? "" : ", ") + gguf::type_info(f.type).name;
++    std::printf("HIP: %s (%s), prefill MoE matmuls for %s\n", prop.name, prop.gcnArchName, formats.c_str());
++    return std::unique_ptr<HipMoe>(new HipMoe(std::move(impl)));
++}
++
++bool HipMoe::supports(gguf::Type t) const { return impl_->kernels.count(t) != 0; }
++
++HipMoe::Launch HipMoe::grouped(const QMatrix& w, const QMatrix* up, const vkc::BufferRange& groups,
++                               uint32_t max_items, uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x,
++                               uint32_t x_stride, bool x_per_assignment, const vkc::BufferRange& y,
++                               uint32_t y_stride) {
++    const Impl::Kernels& k = impl_->kernels.at(w.type);
++    if (w.K % 256) throw std::runtime_error("HIP MoE: K must be a multiple of 256");
++    uint32_t up_offset = 0;
++    if (up) {
++        if (up->type != w.type || up->data.buffer != w.data.buffer || up->data.offset != w.data.offset + w.data.size)
++            throw std::runtime_error("HIP MoE: up must follow gate");
++        up_offset = (uint32_t)w.data.size;
++    }
++    Launch l;
++    l.fn = up ? k.gate_up : k.plain;
++    l.grid[0] = (w.N + QWEN4_MOE_BM - 1) / QWEN4_MOE_BM;
++    l.grid[1] = n_expert;
++    l.grid[2] = (max_items + QWEN4_MOE_BN - 1) / QWEN4_MOE_BN;  // tiles past an expert's assignments exit at once
++    MoeArgs& a = l.args;
++    a.w = impl_->address(w.data);
++    a.x = impl_->address(x);
++    a.y = impl_->address(y);
++    a.groups = impl_->address(groups);
++    a.grid = reinterpret_cast<uint64_t>(k.grid);
++    a.K = w.K;
++    a.N = w.N;
++    a.x_stride = x_stride;
++    a.y_stride = y_stride;
++    a.expert_stride = w.expert_stride;
++    a.n_used = n_used;
++    a.x_per_assignment = x_per_assignment ? 1u : 0u;
++    a.up_offset = up_offset;
++    a.n_expert = n_expert;
++    return l;
++}
++
++void HipMoe::run(const Launch* launches, size_t n) {
++    Impl& m = *impl_;
++    m.check(m.api.hipSetDevice(m.device), "hipSetDevice");  // (per thread: the caller may be another thread)
++    for (size_t i = 0; i < n; ++i) {
++        const Launch& l = launches[i];
++        void* params[] = {const_cast<MoeArgs*>(&l.args)};
++        m.check(m.api.hipModuleLaunchKernel((hipFunction_t)l.fn, l.grid[0], l.grid[1], l.grid[2], QWEN4_MOE_WAVES * 32,
++                                            1, 1, 0, m.stream, params, nullptr),
++                "kernel launch");
++    }
++    m.check(m.api.hipStreamSynchronize(m.stream), "MoE kernels");
++}
++
++}  // namespace qwen4
++
++#endif  // QWEN4_HIP
+diff --git a/engine/src/model/hip_moe.h b/engine/src/model/hip_moe.h
+new file mode 100644
+index 0000000..8e13474
+--- /dev/null
++++ b/engine/src/model/hip_moe.h
+@@ -0,0 +1,59 @@
++// Optional HIP side of the engine: the prefill MoE expert matmuls on the
++// matrix units (engine/hip/moe_matmul.hip), ~1.6-2.5x faster than the Vulkan
++// cooperative-matrix kernels because each lane decodes its weights straight
++// into WMMA registers (see the kernel file).
++//
++// Vulkan stays the engine. A prefill pass is split around each HIP matmul
++// (vkc::Recorder::split): the Vulkan part before it finishes, the CPU launches
++// the HIP kernel and waits, the next Vulkan part starts. Buffers are shared,
++// not copied, in the two ways the driver supports:
++//   - device-local buffers created as MemKind::DeviceShared are exported
++//     (OPAQUE_WIN32 handle) and imported into HIP;
++//   - host-heap buffers (mapped) are registered with hipHostRegister.
++// The HIP runtime is the AMD driver's amdhip64_7.dll, loaded at run time: the
++// engine runs unchanged (Vulkan only) where it, the GPU match or the kernel
++// file is missing, when built without the HIP SDK, or with QWEN4_NO_HIP=1.
++#pragma once
++
++#include "model/quant.h"
++#include "moe_args.h"  // (engine/hip: shared with the kernels)
++
++#include <cstdint>
++#include <memory>
++
++namespace qwen4 {
++
++class HipMoe {
++public:
++    // nullptr if HIP cannot be used (prints why).
++    static std::unique_ptr<HipMoe> create(const vkc::Context& ctx);
++    ~HipMoe();
++    HipMoe(const HipMoe&) = delete;
++    HipMoe& operator=(const HipMoe&) = delete;
++
++    // a kernel exists for this expert weight format
++    bool supports(gguf::Type t) const;
++
++    // One kernel launch, prepared when a pass is recorded and replayed with it.
++    struct Launch {
++        void* fn = nullptr;          // hipFunction_t
++        uint32_t grid[3] = {};
++        MoeArgs args = {};
++    };
++    // The contract of Matvec::record_matmul_grouped (MoE matmuls grouped by
++    // expert; with `up`, silu(w.x) * (up.x)). All buffers must be shareable:
++    // DeviceShared or mapped host memory.
++    Launch grouped(const QMatrix& w, const QMatrix* up, const vkc::BufferRange& groups, uint32_t max_items,
++                   uint32_t n_expert, uint32_t n_used, const vkc::BufferRange& x, uint32_t x_stride,
++                   bool x_per_assignment, const vkc::BufferRange& y, uint32_t y_stride);
++    // Runs the launches in order and waits for them.
++    void run(const Launch* launches, size_t n);
++
++    struct Impl;
++
++private:
++    explicit HipMoe(std::unique_ptr<Impl> impl);
++    std::unique_ptr<Impl> impl_;
++};
++
++}  // namespace qwen4
+diff --git a/engine/src/model/qwen4.cpp b/engine/src/model/qwen4.cpp
+index 64283fc..f62e4b7 100644
+--- a/engine/src/model/qwen4.cpp
++++ b/engine/src/model/qwen4.cpp
+@@ -162,7 +162,7 @@ constexpr uint32_t kHRing = Model::kPrefillChunk + 2 * Model::kMaxVerify;
+ 
+ Buffer f32_buffer(const vkc::Context& c, uint64_t n, MemKind kind = MemKind::DeviceLocal) {
+     Buffer b = Buffer::create(c, std::max<uint64_t>(n, 4) * 4, kind);
+-    std::memset(b.mapped, 0, b.size);
++    if (b.mapped) std::memset(b.mapped, 0, b.size);  // (DeviceShared: written by kernels before use)
+     return b;
+ }
+ }  // namespace
+@@ -182,6 +182,7 @@ Model::Model(const std::string& model_path, const std::string& ngram_path, uint3
+     if (kPleRing < kPrefillChunk + (uint32_t)((cfg_.ple_conv_k - 1) * cfg_.ple_ngram))
+         throw std::runtime_error("PLE ring too small for the prefill chunk");
+     ctx_ = vkc::Context::create();
++    hip_ = HipMoe::create(ctx_);
+     mv_.init(ctx_);
+     k_ = std::make_unique<Kernels>(ctx_, max_selected());
+     model_rows_ = std::make_unique<RowReader>(model_path);
+@@ -229,6 +230,7 @@ Model::Model(const std::string& model_path, const std::string& ngram_path, uint3
+ 
+ Model::~Model() {
+     vkDeviceWaitIdle(ctx_.device);
++    hip_.reset();  // (releases its views of Vulkan memory first)
+     for (auto& [key, p] : passes_) p.rec.destroy(ctx_), p.pool.destroy(ctx_);
+     for (auto& [k, p] : keep_) p.rec.destroy(ctx_), p.pool.destroy(ctx_);
+     destroy_acts(*dec_);
+@@ -298,7 +300,7 @@ void Model::load_layer(int il, Layer& L) {
+ }
+ 
+ void Model::load_weights(bool mtp) {
+-    weights_ = std::make_unique<WeightStore>(ctx_, *file_);
++    weights_ = std::make_unique<WeightStore>(ctx_, *file_, hip_ != nullptr);
+     WeightStore& w = *weights_;
+     const int n_all = cfg_.n_layer + (mtp ? 1 : 0);
+     layers_.resize(n_all);
+@@ -363,11 +365,13 @@ std::unique_ptr<Model::Acts> Model::create_acts(uint32_t T, bool logits) {
+     auto a = std::make_unique<Acts>();
+     a->T = T;
+     const uint64_t n = c.n_embd, hcn = (uint64_t)c.hc * n, used = c.n_expert_used;
++    // what the HIP MoE matmuls of the prefill passes read / write must be shareable
++    const MemKind moe = hip_ && !logits ? MemKind::DeviceShared : MemKind::DeviceLocal;
+     a->res = f32_buffer(ctx_, T * hcn);
+     a->xn = f32_buffer(ctx_, T * hcn);
+     a->lo = f32_buffer(ctx_, T * (uint64_t)(c.hc_lr + c.hc));
+     a->gate = f32_buffer(ctx_, T * hcn);
+-    a->x = f32_buffer(ctx_, T * n);
++    a->x = f32_buffer(ctx_, T * n, moe);
+     a->y = f32_buffer(ctx_, T * n);
+     a->qkvz = f32_buffer(ctx_, T * (uint64_t)(c.gdn_conv_dim() + c.gdn_val_dim()));
+     a->ba = f32_buffer(ctx_, T * 2ull * c.gdn_hv);
+@@ -388,9 +392,9 @@ std::unique_ptr<Model::Acts> Model::create_acts(uint32_t T, bool logits) {
+     a->sg = f32_buffer(ctx_, T);
+     a->ids = f32_buffer(ctx_, T * used);
+     a->wts = f32_buffer(ctx_, T * used);
+-    a->groups = f32_buffer(ctx_, c.n_expert + 1 + T * used);
+-    a->he = f32_buffer(ctx_, T * used * c.n_ff_expert);
+-    a->de = f32_buffer(ctx_, T * used * n);
++    a->groups = f32_buffer(ctx_, c.n_expert + 1 + T * used, moe);
++    a->he = f32_buffer(ctx_, T * used * c.n_ff_expert, moe);
++    a->de = f32_buffer(ctx_, T * used * n, moe);
+     a->shg = f32_buffer(ctx_, T * (uint64_t)c.n_ff_shared);
+     a->shu = f32_buffer(ctx_, T * (uint64_t)c.n_ff_shared);
+     a->shh = f32_buffer(ctx_, T * (uint64_t)c.n_ff_shared);
+@@ -616,15 +620,25 @@ void Model::record_pass(Pass& pass, Acts& a, const PassSpec& spec) {
+             bar("moe.down");
+         } else {  // group the chunk's tokens by expert, then batched expert matmuls
+             run(K.moe_group, {a.ids, a.groups}, PushGroup{T * used, (uint32_t)c.n_expert}, 1);
++            proj(L.down_sh, a.shh, a.sho);  // (the shared expert: independent of the grouping)
+             bar("moe.group");
+-            mv_.record_matmul_grouped(ctx_, rec, pass.pool, L.gate_exps, &L.up_exps, a.groups, T, c.n_expert, used,
+-                                      a.x, n, false, a.he, ff);
+-            pending += L.gate_exps.data.size + L.up_exps.data.size;  // upper bound: all experts
+-            proj(L.down_sh, a.shh, a.sho);
++            // Routed experts on HIP's WMMA kernels where there is one for the weight
++            // format (the pass is split around it), else on the Vulkan matmuls.
++            auto experts = [&](const QMatrix& w, const QMatrix* up, const Buffer& x, uint32_t x_stride,
++                               bool x_per_assignment, const Buffer& y, uint32_t y_stride) {
++                if (hip_ && hip_->supports(w.type)) {
++                    const HipMoe::Launch l = hip_->grouped(w, up, a.groups, T, c.n_expert, used, x, x_stride,
++                                                           x_per_assignment, y, y_stride);
++                    rec.split(ctx_, [hip = hip_.get(), l] { hip->run(&l, 1); });
++                } else {
++                    mv_.record_matmul_grouped(ctx_, rec, pass.pool, w, up, a.groups, T, c.n_expert, used, x, x_stride,
++                                              x_per_assignment, y, y_stride);
++                }
++                pending += w.data.size + (up ? up->data.size : 0);  // upper bound: all experts
++            };
++            experts(L.gate_exps, &L.up_exps, a.x, n, false, a.he, ff);
+             bar("moe.gate_up");
+-            mv_.record_matmul_grouped(ctx_, rec, pass.pool, L.down_exps, nullptr, a.groups, T, c.n_expert, used, a.he,
+-                                      ff, true, a.de, n);
+-            pending += L.down_exps.data.size;
++            experts(L.down_exps, nullptr, a.he, ff, true, a.de, n);
+             bar("moe.down");
+         }
+         run(K.moe_combine, {a.de, a.wts, a.sho, a.sg, a.y}, PushCombine{n, used}, (n + 255) / 256, T);
+diff --git a/engine/src/model/qwen4.h b/engine/src/model/qwen4.h
+index 804860a..a3bc003 100644
+--- a/engine/src/model/qwen4.h
++++ b/engine/src/model/qwen4.h
+@@ -18,6 +18,7 @@
+ 
+ #include "host/row_reader.h"
+ #include "model/config.h"
++#include "model/hip_moe.h"
+ #include "model/quant.h"
+ #include "model/weights.h"
+ 
+@@ -139,6 +140,7 @@ private:
+     vkc::Context ctx_;
+     std::unique_ptr<WeightStore> weights_;
+     Matvec mv_;
++    std::unique_ptr<HipMoe> hip_;   // prefill MoE matmuls on HIP (nullptr: all on Vulkan)
+     std::vector<Layer> layers_;     // trunk, then the MTP layer (if loaded)
+     int mtp_layer_ = -1;            // index in layers_
+     uint32_t out_hc_norm_ = 0;
+diff --git a/engine/src/model/weights.cpp b/engine/src/model/weights.cpp
+index 644b597..ff79ae9 100644
+--- a/engine/src/model/weights.cpp
++++ b/engine/src/model/weights.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "model/repack.h"
+ 
++#include <algorithm>
+ #include <cstdio>
+ #include <cstring>
+ 
+@@ -11,6 +12,7 @@ namespace {
+ constexpr uint64_t kArenaBytes = 1ull << 30;     // 1 GiB per arena buffer
+ constexpr uint64_t kAlign = 256;                 // offset alignment inside an arena
+ constexpr uint64_t kDeviceMargin = 1536ull << 20; // keep 1.5 GiB of device budget free
++constexpr uint64_t kStagingBytes = 64ull << 20;   // shared arenas: upload piece
+ 
+ // Free bytes of the device-local heap according to VK_EXT_memory_budget.
+ uint64_t device_budget_left(const vkc::Context& ctx) {
+@@ -35,23 +37,52 @@ float bf16_to_f32(uint16_t v) {
+ WeightStore::~WeightStore() {
+     for (auto& a : arenas_) a.buf.destroy(ctx_);
+     aux_buf_.destroy(ctx_);
++    if (staging_.buffer) staging_.destroy(ctx_);
++    if (upload_.pool) upload_.destroy(ctx_);
+ }
+ 
+ vkc::BufferRange WeightStore::alloc(uint64_t bytes) {
+     if (bytes > kArenaBytes) throw std::runtime_error("tensor larger than an arena");
+     if (arenas_.empty() || arenas_.back().used + bytes > kArenaBytes) {
+         const bool device = device_budget_left(ctx_) > kArenaBytes + kDeviceMargin;
++        const vkc::MemKind dev = shared_ ? vkc::MemKind::DeviceShared : vkc::MemKind::DeviceLocal;
+         Arena a;
+-        a.buf = vkc::Buffer::create(ctx_, kArenaBytes, device ? vkc::MemKind::DeviceLocal : vkc::MemKind::Host);
++        a.buf = vkc::Buffer::create(ctx_, kArenaBytes, device ? dev : vkc::MemKind::Host);
+         arenas_.push_back(std::move(a));
+     }
+     Arena& a = arenas_.back();
+     vkc::BufferRange r(a.buf, a.used, bytes);
+     a.used = (a.used + bytes + kAlign - 1) / kAlign * kAlign;
+-    (a.buf.kind == vkc::MemKind::DeviceLocal ? bytes_device_ : bytes_host_) += bytes;
++    (a.buf.kind == vkc::MemKind::Host ? bytes_host_ : bytes_device_) += bytes;
+     return r;
+ }
+ 
++void WeightStore::load_staged(const gguf::Tensor& t, const vkc::BufferRange& range) {
++    if (!staging_.buffer) {
++        staging_ = vkc::Buffer::create(ctx_, kStagingBytes, vkc::MemKind::Host);
++        upload_ = vkc::Recorder::create(ctx_, 0);
++    }
++    const uint64_t K = t.dims[0], rows = t.rows();
++    const uint64_t raw_row = gguf::row_bytes(t.type, K), packed_row = packed_row_bytes(t.type, K);
++    const uint64_t piece = std::max<uint64_t>(1, kStagingBytes / packed_row);  // rows per upload
++    std::vector<uint8_t> raw;
++    for (uint64_t r0 = 0; r0 < rows; r0 += piece) {
++        const uint64_t n = std::min(piece, rows - r0);
++        auto* dst = static_cast<uint8_t*>(staging_.mapped);
++        if (packed_row == raw_row) {
++            file_.read(t, dst, r0 * raw_row, n * raw_row);
++        } else {
++            raw.resize(n * raw_row);
++            file_.read(t, raw.data(), r0 * raw_row, n * raw_row);
++            repack_blocks(t.type, raw.data(), dst, n * K / gguf::type_info(t.type).block_elems);
++        }
++        upload_.begin(ctx_);
++        upload_.copy(vkc::BufferRange(staging_, 0, n * packed_row), *range.buffer, range.offset + r0 * packed_row);
++        upload_.end();
++        upload_.submit_and_wait(ctx_);
++    }
++}
++
+ QMatrix WeightStore::load_into(const gguf::Tensor& t, vkc::BufferRange range) {
+     QMatrix m;
+     m.type = t.type;
+@@ -60,6 +91,10 @@ QMatrix WeightStore::load_into(const gguf::Tensor& t, vkc::BufferRange range) {
+     const uint64_t packed_row = packed_row_bytes(t.type, t.dims[0]);
+     if (t.dims.size() == 3) m.expert_stride = (uint32_t)(packed_row * t.dims[1]);
+     m.data = range;
++    if (!m.data.buffer->mapped) {
++        load_staged(t, range);
++        return m;
++    }
+     char* dst = static_cast<char*>(m.data.buffer->mapped) + m.data.offset;
+     if (packed_row == gguf::row_bytes(t.type, t.dims[0])) {
+         file_.read(t, dst);  // layout unchanged: read straight into GPU memory
+diff --git a/engine/src/model/weights.h b/engine/src/model/weights.h
+index e2ed6d9..2675007 100644
+--- a/engine/src/model/weights.h
++++ b/engine/src/model/weights.h
+@@ -6,7 +6,9 @@
+ // host heap; on this APU both are the same LPDDR5X, device-local is ~8% faster.
+ //
+ // Weights are copied in with plain file reads straight into the mapped arena
+-// memory; the model file is never mapped as a whole.
++// memory; the model file is never mapped as a whole. With `shared` (HIP
++// kernels read the weights too) device arenas are MemKind::DeviceShared, which
++// is not host-visible: weights go through a staging buffer and a GPU copy.
+ //
+ // Small parameters that kernels read directly (norm weights, conv weights,
+ // ssm_a, dt_bias, ...) are converted to float32 into one `aux` buffer and
+@@ -24,7 +26,8 @@ namespace qwen4 {
+ 
+ class WeightStore {
+ public:
+-    WeightStore(const vkc::Context& ctx, const gguf::File& file) : ctx_(ctx), file_(file) {}
++    WeightStore(const vkc::Context& ctx, const gguf::File& file, bool shared = false)
++        : ctx_(ctx), file_(file), shared_(shared) {}
+     ~WeightStore();
+ 
+     // Raw ggml bytes of a tensor as a matvec operand (K = dims[0], N = dims[1]).
+@@ -45,9 +48,14 @@ public:
+ private:
+     vkc::BufferRange alloc(uint64_t bytes);
+     QMatrix load_into(const gguf::Tensor& t, vkc::BufferRange range);
++    // load_into for an arena that is not host-visible: rows through the staging buffer
++    void load_staged(const gguf::Tensor& t, const vkc::BufferRange& range);
+ 
+     const vkc::Context& ctx_;
+     const gguf::File& file_;
++    const bool shared_;
++    vkc::Buffer staging_;     // (shared_) host-visible, kStagingBytes
++    vkc::Recorder upload_;    // (shared_) staging -> arena copies
+     struct Arena {
+         vkc::Buffer buf;
+         uint64_t used = 0;
+diff --git a/engine/src/vk/buffer.cpp b/engine/src/vk/buffer.cpp
+index 92a98f0..6d64cc3 100644
+--- a/engine/src/vk/buffer.cpp
++++ b/engine/src/vk/buffer.cpp
+@@ -1,5 +1,10 @@
+ #include "vk/buffer.h"
+ 
++#ifdef _WIN32
++#include <windows.h>
++#include <vulkan/vulkan_win32.h>
++#endif
++
+ namespace vkc {
+ 
+ const char* mem_kind_name(MemKind k) {
+@@ -7,16 +12,28 @@ const char* mem_kind_name(MemKind k) {
+         case MemKind::DeviceLocal: return "device-local";
+         case MemKind::Host: return "host";
+         case MemKind::HostCached: return "host-cached";
++        case MemKind::DeviceShared: return "device-shared";
+     }
+     return "?";
+ }
+ 
++// the external handle type of DeviceShared memory
++#ifdef _WIN32
++constexpr auto kExportHandle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++#else
++constexpr auto kExportHandle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++#endif
++
+ Buffer Buffer::create(const Context& ctx, VkDeviceSize size, MemKind kind) {
+     Buffer b;
+     b.size = size;
+     b.kind = kind;
++    const bool shared = kind == MemKind::DeviceShared;
++    if (shared && !ctx.external_memory) throw std::runtime_error("device-shared memory: no external memory support");
+ 
+-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++    VkExternalMemoryBufferCreateInfo ebci{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
++    ebci.handleTypes = kExportHandle;
++    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, shared ? &ebci : nullptr};
+     bci.size = size;
+     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+@@ -53,17 +70,41 @@ Buffer Buffer::create(const Context& ctx, VkDeviceSize size, MemKind kind) {
+                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | amd_uncached);
+             break;
++        case MemKind::DeviceShared:  // (the only type the driver offers for exportable buffers)
++            type = ctx.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, amd_uncached);
++            break;
+     }
+ 
+-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    VkExportMemoryAllocateInfo emai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
++    emai.handleTypes = kExportHandle;
++    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, shared ? &emai : nullptr};
+     mai.allocationSize = req.size;
+     mai.memoryTypeIndex = type;
+     VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &b.memory));
++    b.alloc_size = req.size;
+     VK_CHECK(vkBindBufferMemory(ctx.device, b.buffer, b.memory, 0));
+-    VK_CHECK(vkMapMemory(ctx.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
++    if (ctx.mem_props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++        VK_CHECK(vkMapMemory(ctx.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
+     return b;
+ }
+ 
++void* Buffer::export_win32(const Context& ctx) const {
++#ifdef _WIN32
++    if (kind != MemKind::DeviceShared) throw std::runtime_error("export_win32: not a device-shared buffer");
++    auto get = (PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(ctx.device, "vkGetMemoryWin32HandleKHR");
++    if (!get) throw std::runtime_error("vkGetMemoryWin32HandleKHR not available");
++    VkMemoryGetWin32HandleInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
++    info.memory = memory;
++    info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++    HANDLE h = nullptr;
++    VK_CHECK(get(ctx.device, &info, &h));
++    return h;
++#else
++    (void)ctx;
++    throw std::runtime_error("export_win32: Windows only");
++#endif
++}
++
+ void Buffer::destroy(const Context& ctx) {
+     if (mapped) vkUnmapMemory(ctx.device, memory);
+     if (buffer) vkDestroyBuffer(ctx.device, buffer, nullptr);
+diff --git a/engine/src/vk/buffer.h b/engine/src/vk/buffer.h
+index d390825..8457639 100644
+--- a/engine/src/vk/buffer.h
++++ b/engine/src/vk/buffer.h
+@@ -6,6 +6,10 @@
+ //                   weights are memcpy'd straight in without a staging copy.
+ //   Host          - system-memory heap, host-visible + coherent.
+ //   HostCached    - system-memory heap, CPU-cached (best for GPU->CPU readback).
++//   DeviceShared  - device-local heap, exportable to HIP (OPAQUE_WIN32 handle).
++//                   The driver only exports its non-host-visible device type,
++//                   so these buffers are not mapped: they are filled by GPU
++//                   copies (WeightStore stages the weights) or by kernels.
+ #pragma once
+ 
+ #include "vk/context.h"
+@@ -14,17 +18,20 @@
+ 
+ namespace vkc {
+ 
+-enum class MemKind { DeviceLocal, Host, HostCached };
++enum class MemKind { DeviceLocal, Host, HostCached, DeviceShared };
+ 
+ struct Buffer {
+     VkBuffer buffer = VK_NULL_HANDLE;
+     VkDeviceMemory memory = VK_NULL_HANDLE;
+     VkDeviceSize size = 0;
++    VkDeviceSize alloc_size = 0;  // of the VkDeviceMemory (>= size)
+     void* mapped = nullptr;  // non-null when the memory is host-visible
+     MemKind kind = MemKind::DeviceLocal;
+ 
+     static Buffer create(const Context& ctx, VkDeviceSize size, MemKind kind);
+     void destroy(const Context& ctx);
++    // DeviceShared: a new Win32 handle to the memory (the caller closes it).
++    void* export_win32(const Context& ctx) const;
+ 
+     template <class T> T* data() { return static_cast<T*>(mapped); }
+ };
+diff --git a/engine/src/vk/commands.cpp b/engine/src/vk/commands.cpp
+index 6b5523d..f7b3abb 100644
+--- a/engine/src/vk/commands.cpp
++++ b/engine/src/vk/commands.cpp
+@@ -14,6 +14,7 @@ Recorder Recorder::create(const Context& ctx, uint32_t max_timestamps) {
+     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+     ai.commandBufferCount = 1;
+     VK_CHECK(vkAllocateCommandBuffers(ctx.device, &ai, &r.cmd));
++    r.parts = {r.cmd};
+ 
+     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+     VK_CHECK(vkCreateFence(ctx.device, &fci, nullptr, &r.fence));
+@@ -36,6 +37,10 @@ void Recorder::destroy(const Context& ctx) {
+ }
+ 
+ void Recorder::begin(const Context& ctx) {
++    if (parts.size() > 1) vkFreeCommandBuffers(ctx.device, pool, (uint32_t)parts.size() - 1, parts.data() + 1);
++    parts.resize(1);
++    between.clear();
++    cmd = parts[0];
+     VK_CHECK(vkResetCommandBuffer(cmd, 0));
+     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+     VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+@@ -49,6 +54,20 @@ void Recorder::begin(const Context& ctx) {
+ 
+ void Recorder::end() { VK_CHECK(vkEndCommandBuffer(cmd)); }
+ 
++void Recorder::split(const Context& ctx, std::function<void()> fn) {
++    end();
++    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    ai.commandPool = pool;
++    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    ai.commandBufferCount = 1;
++    VK_CHECK(vkAllocateCommandBuffers(ctx.device, &ai, &cmd));
++    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
++    parts.push_back(cmd);
++    between.push_back(std::move(fn));
++    barrier();  // (caches: what ran in between wrote memory behind Vulkan's back)
++}
++
+ void Recorder::dispatch(const Pipeline& p, VkDescriptorSet set, const void* push, uint32_t gx,
+                         uint32_t gy, uint32_t gz) {
+     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+@@ -83,24 +102,27 @@ void Recorder::timestamp(const std::string& label) {
+ }
+ 
+ void Recorder::submit_and_wait(const Context& ctx, double expected_ms) {
+-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+-    si.commandBufferCount = 1;
+-    si.pCommandBuffers = &cmd;
+-    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, fence));
+-    if (expected_ms > 3.0) {
+-        // Sleep in the driver until shortly before the expected finish, then poll:
+-        // a plain blocking wait wakes the thread up to ~1.5 ms late on Windows.
+-        const uint64_t sleep_ns = (uint64_t)((expected_ms - 2.0) * 1e6);
+-        const VkResult r = vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, sleep_ns);
+-        if (r == VK_TIMEOUT) {
+-            while (vkGetFenceStatus(ctx.device, fence) == VK_NOT_READY) {}
++    for (size_t i = 0; i < parts.size(); ++i) {
++        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++        si.commandBufferCount = 1;
++        si.pCommandBuffers = &parts[i];
++        VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, fence));
++        if (expected_ms > 3.0 && parts.size() == 1) {
++            // Sleep in the driver until shortly before the expected finish, then poll:
++            // a plain blocking wait wakes the thread up to ~1.5 ms late on Windows.
++            const uint64_t sleep_ns = (uint64_t)((expected_ms - 2.0) * 1e6);
++            const VkResult r = vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, sleep_ns);
++            if (r == VK_TIMEOUT) {
++                while (vkGetFenceStatus(ctx.device, fence) == VK_NOT_READY) {}
++            } else {
++                VK_CHECK(r);
++            }
+         } else {
+-            VK_CHECK(r);
++            VK_CHECK(vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, UINT64_MAX));
+         }
+-    } else {
+-        VK_CHECK(vkWaitForFences(ctx.device, 1, &fence, VK_TRUE, UINT64_MAX));
++        VK_CHECK(vkResetFences(ctx.device, 1, &fence));
++        if (i < between.size()) between[i]();
+     }
+-    VK_CHECK(vkResetFences(ctx.device, 1, &fence));
+ }
+ 
+ std::vector<double> Recorder::read_intervals(const Context& ctx) {
+diff --git a/engine/src/vk/commands.h b/engine/src/vk/commands.h
+index f2e4dd9..9d44c3e 100644
+--- a/engine/src/vk/commands.h
++++ b/engine/src/vk/commands.h
+@@ -1,10 +1,14 @@
+-// Command recording. A `Recorder` wraps one command buffer plus a timestamp
++// Command recording. A `Recorder` wraps a command buffer plus a timestamp
+ // query pool: record dispatches and barriers once, then `submit_and_wait()` as
+ // many times as needed (decode steps are replayed, not re-recorded).
++//
++// A recording can be split into parts with CPU work in between (`split()`):
++// the prefill passes run some kernels in HIP on memory shared with Vulkan.
+ #pragma once
+ 
+ #include "vk/pipeline.h"
+ 
++#include <functional>
+ #include <string>
+ #include <vector>
+ 
+@@ -12,7 +16,9 @@ namespace vkc {
+ 
+ struct Recorder {
+     VkCommandPool pool = VK_NULL_HANDLE;
+-    VkCommandBuffer cmd = VK_NULL_HANDLE;
++    VkCommandBuffer cmd = VK_NULL_HANDLE;     // the command buffer being recorded
++    std::vector<VkCommandBuffer> parts;       // the recording, in order (parts.back() == cmd)
++    std::vector<std::function<void()>> between;  // between[i] runs after parts[i] has finished
+     VkFence fence = VK_NULL_HANDLE;
+     VkQueryPool queries = VK_NULL_HANDLE;
+     uint32_t max_timestamps = 0;
+@@ -23,6 +29,12 @@ struct Recorder {
+ 
+     void begin(const Context& ctx);
+     void end();
++    // Ends the current part; recording continues in a new command buffer that
++    // starts with a barrier. At submit time `fn` runs on the CPU after the
++    // parts so far have finished on the GPU and before the next one starts.
++    // Timestamps continue across parts (the interval spanning a split includes
++    // the GPU-idle time of the round trip).
++    void split(const Context& ctx, std::function<void()> fn);
+ 
+     // Bind + push constants + dispatch.
+     void dispatch(const Pipeline& p, VkDescriptorSet set, const void* push, uint32_t gx,
+@@ -35,7 +47,9 @@ struct Recorder {
+     // since the previous timestamp.
+     void timestamp(const std::string& label);
+ 
+-    // expected_ms > 3: sleep until ~2 ms before the expected finish, then poll the fence.
++    // Submits every part (running the split functions in between) and waits.
++    // expected_ms > 3 (unsplit recordings): sleep until ~2 ms before the expected
++    // finish, then poll the fence.
+     void submit_and_wait(const Context& ctx, double expected_ms = 0);
+     // Seconds between consecutive timestamps of the last submission.
+     std::vector<double> read_intervals(const Context& ctx);
+diff --git a/engine/src/vk/context.cpp b/engine/src/vk/context.cpp
+index 7091dab..17b24c8 100644
+--- a/engine/src/vk/context.cpp
++++ b/engine/src/vk/context.cpp
+@@ -51,10 +51,13 @@ Context Context::create(bool validation) {
+ 
+     VkPhysicalDeviceSubgroupSizeControlProperties sg{
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+-    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg};
++    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, &sg};
++    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+     vkGetPhysicalDeviceProperties2(c.phys, &p2);
+     c.subgroup_min = sg.minSubgroupSize;
+     c.subgroup_max = sg.maxSubgroupSize;
++    c.luid_valid = id.deviceLUIDValid;
++    std::memcpy(c.luid, id.deviceLUID, sizeof c.luid);
+ 
+     // --- one compute queue ------------------------------------------------
+     vkGetPhysicalDeviceQueueFamilyProperties(c.phys, &n, nullptr);
+@@ -96,6 +99,11 @@ Context Context::create(bool validation) {
+     vkEnumerateDeviceExtensionProperties(c.phys, nullptr, &n, avail.data());
+     if (has_extension(avail, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+         dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
++    // memory shared with HIP (the name is spelled out: the define lives in vulkan_win32.h)
++    if (has_extension(avail, "VK_KHR_external_memory_win32")) {
++        dev_exts.push_back("VK_KHR_external_memory_win32");
++        c.external_memory = true;
++    }
+     // cooperative matrices (prefill matmuls): enabled if 16x16x16 f16 -> f32 is supported
+     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+     if (has_extension(avail, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && !std::getenv("QWEN4_NO_COOPMAT")) {
+diff --git a/engine/src/vk/context.h b/engine/src/vk/context.h
+index 901fc0f..b568ecc 100644
+--- a/engine/src/vk/context.h
++++ b/engine/src/vk/context.h
+@@ -31,6 +31,11 @@ struct Context {
+     float timestamp_period_ns = 1.0f;  // nanoseconds per timestamp tick
+     // VK_KHR_cooperative_matrix with 16x16x16 f16 x f16 -> f32 (subgroup scope)
+     bool coopmat_f16 = false;
++    // VK_KHR_external_memory_win32: MemKind::DeviceShared buffers can be
++    // exported (to HIP, see src/hip/hip_moe.h)
++    bool external_memory = false;
++    uint8_t luid[8] = {};   // the GPU's LUID (matches the same GPU in other APIs)
++    bool luid_valid = false;
+ 
+     // Creates the context on the first discrete-or-integrated GPU found.
+     // `validation` enables VK_LAYER_KHRONOS_validation (slow; for debugging).
+diff --git a/engine/tools/bench_matmul.cpp b/engine/tools/bench_matmul.cpp
+new file mode 100644
+index 0000000..a3ddaae
+--- /dev/null
++++ b/engine/tools/bench_matmul.cpp
+@@ -0,0 +1,143 @@
++// Speed of the batched (prefill) matmul kernels on the model's shapes: the MoE
++// expert matmuls grouped by expert (a 1024-token chunk, every token routed to
++// 8 of 256 experts at random) and the dense matmuls. Weights are random bytes
++// with a small f16 scale (timing does not depend on the values).
++//
++// Usage: bench_matmul [type-filter]
++#include "model/quant.h"
++#include "model/repack.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <random>
++
++using namespace vkc;
++using gguf::Type;
++
++namespace {
++
++struct Shape {
++    Type type;
++    uint32_t K, N;
++    enum Kind { Dense, GateUp, Down } kind;
++    const char* what;
++};
++
++constexpr uint32_t kT = 1024, kUsed = 8, kExperts = 256;
++
++// Every token picks kUsed distinct experts; returns groups = offs[kExperts + 1]
++// then the assignment list ordered by expert (the layout moe_group.comp writes).
++std::vector<uint32_t> random_groups(std::mt19937& rng, uint32_t& max_items) {
++    std::vector<uint32_t> ids(kT * kUsed);
++    std::vector<uint32_t> p(kExperts);
++    for (uint32_t t = 0; t < kT; ++t) {
++        for (uint32_t i = 0; i < kExperts; ++i) p[i] = i;
++        for (uint32_t s = 0; s < kUsed; ++s) {
++            std::swap(p[s], p[s + rng() % (kExperts - s)]);
++            ids[t * kUsed + s] = p[s];
++        }
++    }
++    std::vector<uint32_t> groups(kExperts + 1 + kT * kUsed), cnt(kExperts);
++    for (uint32_t id : ids) cnt[id]++;
++    uint32_t run = 0;
++    max_items = 0;
++    for (uint32_t e = 0; e < kExperts; ++e) {
++        groups[e] = run;
++        run += cnt[e];
++        max_items = std::max(max_items, cnt[e]);
++        cnt[e] = 0;
++    }
++    groups[kExperts] = run;
++    for (uint32_t a = 0; a < kT * kUsed; ++a) groups[kExperts + 1 + groups[ids[a]] + cnt[ids[a]]++] = a;
++    return groups;
++}
++
++}  // namespace
++
++int run(int argc, char** argv) {
++    const std::string filter = argc > 1 ? argv[1] : "";
++    const std::vector<Shape> shapes = {
++        {Type::IQ3_S, 2048, 512, Shape::GateUp, "expert gate+up"},
++        {Type::IQ3_S, 512, 2048, Shape::Down, "expert down"},
++        {Type::IQ3_XXS, 2048, 512, Shape::GateUp, "expert gate+up"},
++        {Type::IQ3_XXS, 512, 2048, Shape::Down, "expert down"},
++        {Type::IQ2_S, 2048, 512, Shape::GateUp, "expert gate+up"},
++        {Type::IQ2_S, 512, 2048, Shape::Down, "expert down"},
++        {Type::IQ4_XS, 2048, 12288, Shape::Dense, "GDN qkvz"},
++        {Type::Q5_K, 4096, 2048, Shape::Dense, "GDN out"},
++        {Type::Q8_0, 2048, 512, Shape::Dense, "shared gate/up"},
++    };
++
++    Context ctx = Context::create();
++    qwen4::Matvec mv;
++    mv.init(ctx);
++    DescriptorPool pool = DescriptorPool::create(ctx, 4096, 20480);
++    Recorder rec = Recorder::create(ctx, 64);
++    std::mt19937 rng(7);
++    uint32_t max_items = 0;
++    const std::vector<uint32_t> g = random_groups(rng, max_items);
++    Buffer groups = Buffer::create(ctx, g.size() * 4, MemKind::DeviceLocal);
++    std::memcpy(groups.mapped, g.data(), g.size() * 4);
++
++    std::printf("%u tokens, MoE: %u of %u experts per token (at most %u tokens per expert), %s\n", kT, kUsed,
++                kExperts, max_items, mv.coop() ? "cooperative matrices" : "fp32 tiled");
++    std::printf("%-8s %-16s %6s %6s %9s %9s %8s %8s\n", "type", "use", "K", "N", "MB", "ms", "TFLOPS", "GB/s");
++    for (const Shape& s : shapes) {
++        const char* tname = gguf::type_info(s.type).name;
++        if (!filter.empty() && filter != tname) continue;
++        const uint32_t n_mats = s.kind == Shape::Dense ? 1 : s.kind == Shape::GateUp ? 2 * kExperts : kExperts;
++        const uint64_t mat_bytes = qwen4::packed_row_bytes(s.type, s.K) * s.N;
++        Buffer w = Buffer::create(ctx, mat_bytes * n_mats, MemKind::DeviceLocal);
++        auto* p = static_cast<uint32_t*>(w.mapped);
++        for (uint64_t i = 0; i < w.size / 4; ++i) p[i] = rng() & 0x3BFF3BFFu;  // small finite f16 values
++        const uint32_t x_rows = s.kind == Shape::Down ? kT * kUsed : kT;
++        const uint32_t y_rows = s.kind == Shape::Dense ? kT : kT * kUsed;
++        Buffer x = Buffer::create(ctx, (uint64_t)x_rows * s.K * 4, MemKind::DeviceLocal);
++        auto* xf = static_cast<float*>(x.mapped);
++        for (uint64_t i = 0; i < (uint64_t)x_rows * s.K; ++i) xf[i] = (float)(rng() % 2001) / 1000.0f - 1.0f;
++        Buffer y = Buffer::create(ctx, (uint64_t)y_rows * s.N * 4, MemKind::DeviceLocal);
++
++        const uint64_t expert_bytes = s.kind == Shape::Dense ? mat_bytes : mat_bytes * kExperts;
++        const qwen4::QMatrix m{s.type, s.K, s.N, BufferRange(w, 0, expert_bytes), (uint32_t)mat_bytes};
++        const qwen4::QMatrix up{s.type, s.K, s.N, BufferRange(w, expert_bytes, expert_bytes), (uint32_t)mat_bytes};
++        const int reps = 10;
++        rec.begin(ctx);
++        for (int r = 0; r < reps; ++r) {
++            if (s.kind == Shape::Dense) mv.record_matmul(ctx, rec, pool, m, kT, x, 0, s.K, y, 0, s.N);
++            else if (s.kind == Shape::GateUp)
++                mv.record_matmul_grouped(ctx, rec, pool, m, &up, groups, kT, kExperts, kUsed, x, s.K, false, y, s.N);
++            else mv.record_matmul_grouped(ctx, rec, pool, m, nullptr, groups, kT, kExperts, kUsed, x, s.K, true, y, s.N);
++            rec.barrier();
++            rec.timestamp("rep");
++        }
++        rec.end();
++        rec.submit_and_wait(ctx);
++        auto t = rec.read_intervals(ctx);
++        std::sort(t.begin(), t.end());
++        const double sec = t[t.size() / 2];
++        const double rows_x_tokens = (double)s.N * (s.kind == Shape::Dense ? kT : kT * kUsed);
++        const double flops = 2.0 * s.K * rows_x_tokens * (s.kind == Shape::GateUp ? 2 : 1);
++        const double bytes = (double)mat_bytes * n_mats;
++        std::printf("%-8s %-16s %6u %6u %9.1f %9.3f %8.2f %8.1f\n", tname, s.what, s.K, s.N, bytes / 1e6, sec * 1e3,
++                    flops / sec / 1e12, bytes / sec / 1e9);
++        w.destroy(ctx);
++        x.destroy(ctx);
++        y.destroy(ctx);
++    }
++    groups.destroy(ctx);
++    mv.destroy(ctx);
++    pool.destroy(ctx);
++    rec.destroy(ctx);
++    ctx.destroy();
++    return 0;
++}
++
++int main(int argc, char** argv) {
++    try {
++        return run(argc, argv);
++    } catch (const std::exception& e) {
++        std::fprintf(stderr, "error: %s\n", e.what());
++        return 1;
++    }
++}
+diff --git a/engine/tools/run_tokens.cpp b/engine/tools/run_tokens.cpp
+index 1c92e0c..6e4327a 100644
+--- a/engine/tools/run_tokens.cpp
++++ b/engine/tools/run_tokens.cpp
+@@ -23,7 +23,7 @@
+ #include <numeric>
+ #include <sstream>
+ 
+-int main(int argc, char** argv) {
++static int run(int argc, char** argv) {
+     if (argc < 4) {
+         std::printf("usage: run_tokens MODEL.gguf NGRAM.gguf --tokens a,b,c [--gen N] [--dump FILE]\n");
+         return 2;
+@@ -158,3 +158,12 @@ int main(int argc, char** argv) {
+     model.print_profile();  // per-stage breakdown of the last step (with --profile)
+     return 0;
+ }
++
++int main(int argc, char** argv) {
++    try {
++        return run(argc, argv);
++    } catch (const std::exception& e) {
++        std::fprintf(stderr, "error: %s\n", e.what());
++        return 1;
++    }
++}
+diff --git a/xmake.lua b/xmake.lua
+index 8c81575..7a0abbe 100644
+--- a/xmake.lua
++++ b/xmake.lua
+@@ -49,6 +49,31 @@ local matvec_variants = {
+     {"_mmc_gu", {"MATMUL", "COOPMAT", "MUL_MAT_ID", "GATE_UP"}},
+ }
+ 
++-- Optional HIP kernels: engine/hip/*.hip -> build-xmake/shaders/<name>.hsaco,
++-- compiled by the HIP SDK's hipcc for one GPU architecture (as QWEN4_HIP in
++-- CMake). The SDK is found through HIP_PATH (its root: include/hip, bin/hipcc);
++-- without it the engine is Vulkan only.
++option("hip")
++    set_default(true)
++    set_showmenu(true)
++    set_description("Build the HIP kernels if the HIP SDK is found (HIP_PATH)")
++option_end()
++option("hip_arch")
++    set_default("gfx1150")
++    set_showmenu(true)
++    set_description("GPU architecture of the HIP kernels")
++option_end()
++
++-- the HIP SDK root if the kernels are to be built, else nil (script scope)
++local function hip_root()
++    local root = os.getenv("HIP_PATH")
++    if not has_config("hip") or not root then return nil end
++    local hipcc = path.join(root, "bin", is_host("windows") and "hipcc.exe" or "hipcc")
++    if os.isfile(hipcc) and os.isfile(path.join(root, "include", "hip", "hip_runtime_api.h")) then
++        return root, hipcc
++    end
++end
++
+ target("shaders")
+     set_kind("phony")
+     on_build(function (target)
+@@ -83,6 +108,22 @@ target("shaders")
+             end, {dependfile = job.spv .. ".d", files = table.join({job.src}, includes),
+                   values = job.defines, changed = not os.isfile(job.spv)})
+         end, {total = #jobs, comax = os.default_njob()})
++
++        local root, hipcc = hip_root()
++        if root then
++            local hipdir = path.join(os.projectdir(), "engine", "hip")
++            local hip_includes = os.files(path.join(hipdir, "*.h"))
++            for _, src in ipairs(os.files(path.join(hipdir, "*.hip"))) do
++                local out = path.join(outdir, path.basename(src) .. ".hsaco")
++                local arch = get_config("hip_arch")
++                depend.on_changed(function ()
++                    vprint("hipcc %s", path.filename(out))
++                    os.vrunv(hipcc, {"--genco", "--offload-arch=" .. arch, "-O3", "-std=c++20", "-I", hipdir, src,
++                                     "-o", out})
++                end, {dependfile = out .. ".d", files = table.join({src}, hip_includes), values = {arch},
++                      changed = not os.isfile(out)})
++            end
++        end
+     end)
+ target_end()
+ 
+@@ -93,20 +134,26 @@ target("qwen4core")
+     set_kind("static")
+     add_deps("shaders")
+     add_files("engine/src/**.cpp")
+-    add_includedirs("engine/src", "engine/shaders", {public = true})
++    add_includedirs("engine/src", "engine/shaders", "engine/hip", {public = true})
+     add_packages("vulkansdk", {public = true})
+     on_load(function (target)
+         import("core.project.config")
+         -- where the engine loads the .spv files from (QWEN4_SHADER_DIR overrides it at run time)
+         local dir = path.unix(path.join(config.builddir({absolute = true}), "shaders"))
+         target:add("defines", format('QWEN4_SHADER_DIR="%s"', dir), {public = true})
++        -- HIP host side: only the runtime API headers (the driver's DLL is loaded at run time)
++        local root = hip_root()
++        if root then
++            target:add("includedirs", path.join(root, "include"))
++            target:add("defines", "QWEN4_HIP")
++        end
+     end)
+ target_end()
+ 
+ -- ---------------------------------------------------------------------------
+ -- Tools and tests: one executable per source file.
+ -- ---------------------------------------------------------------------------
+-for _, name in ipairs({"run_tokens", "chat", "inspect_model", "bench_matvec", "bench_bandwidth"}) do
++for _, name in ipairs({"run_tokens", "chat", "inspect_model", "bench_matvec", "bench_matmul", "bench_bandwidth"}) do
+     target(name)
+         set_kind("binary")
+         add_deps("qwen4core")

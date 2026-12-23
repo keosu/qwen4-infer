@@ -48,6 +48,13 @@ local matvec_variants = {
     {"_mmc_id", {"MATMUL", "COOPMAT", "MUL_MAT_ID"}},
     {"_mmc_gu", {"MATMUL", "COOPMAT", "MUL_MAT_ID", "GATE_UP"}},
 }
+-- MoE matmuls decoding into the cooperative matrices: formats with dequant16
+-- (Matvec::has_direct)
+local direct_variants = {
+    {"_mmd_id", {"MATMUL", "DIRECT", "MUL_MAT_ID"}},
+    {"_mmd_gu", {"MATMUL", "DIRECT", "MUL_MAT_ID", "GATE_UP"}},
+}
+local direct_formats = {matvec_iq3_s = true, matvec_iq3_xxs = true}
 
 target("shaders")
     set_kind("phony")
@@ -65,7 +72,9 @@ target("shaders")
         local jobs = {}
         for _, src in ipairs(os.files(path.join(srcdir, "*.comp"))) do
             local name = path.basename(src)
-            for _, v in ipairs(name:startswith("matvec_") and matvec_variants or {{"", {}}}) do
+            local variants = name:startswith("matvec_") and matvec_variants or {{"", {}}}
+            if direct_formats[name] then variants = table.join(variants, direct_variants) end
+            for _, v in ipairs(variants) do
                 table.insert(jobs, {src = src, spv = path.join(outdir, name .. v[1] .. ".spv"), defines = v[2]})
             end
         end
@@ -106,7 +115,7 @@ target_end()
 -- ---------------------------------------------------------------------------
 -- Tools and tests: one executable per source file.
 -- ---------------------------------------------------------------------------
-for _, name in ipairs({"run_tokens", "chat", "inspect_model", "bench_matvec", "bench_bandwidth"}) do
+for _, name in ipairs({"run_tokens", "chat", "inspect_model", "bench_matvec", "bench_matmul", "bench_bandwidth"}) do
     target(name)
         set_kind("binary")
         add_deps("qwen4core")
